@@ -73,26 +73,29 @@ interface ChatTurn {
 
 const USE_CASE_PRESETS = [
   {
+    badge: "Tổng quan",
+    title: "Khám phá kiến trúc dự án",
+    prompt: "Dự án này đang làm về cái gì? Phân tích kiến trúc tổng thể và các thành phần chính.",
+    accent: "from-cyan-500/15 to-indigo-500/10 border-cyan-500/25 text-cyan-300",
+  },
+  {
     badge: "Use Case 1 · Flow",
+    title: "Truy vết luồng đăng nhập",
     prompt: "Luồng đăng nhập của hệ thống đang hoạt động như thế nào?",
+    accent: "from-indigo-500/15 to-violet-500/10 border-indigo-500/25 text-indigo-300",
   },
   {
     badge: "Use Case 2 · Modify",
+    title: "Định vị file cần sửa cho tính năng mới",
     prompt:
       "Tôi muốn bổ sung chức năng khóa tài khoản sau 5 lần đăng nhập sai. Tôi cần chỉnh sửa những file nào?",
-  },
-  {
-    badge: "Use Case 3 · Data Trace",
-    prompt:
-      "Dữ liệu thông tin người dùng được lấy từ Database và hiển thị trên giao diện như thế nào?",
+    accent: "from-rose-500/15 to-amber-500/10 border-rose-500/25 text-rose-300",
   },
   {
     badge: "Use Case 4 · Impact",
-    prompt: "Nếu thay đổi UserService thì những module nào có thể bị ảnh hưởng?",
-  },
-  {
-    badge: "Order Flow",
-    prompt: "Tôi muốn tìm hiểu luồng tạo đơn hàng trong hệ thống.",
+    title: "Phân tích tác động phụ thuộc",
+    prompt: "Nếu thay đổi service hoặc model cốt lõi thì những module nào có thể bị ảnh hưởng?",
+    accent: "from-emerald-500/15 to-teal-500/10 border-emerald-500/25 text-emerald-300",
   },
 ];
 
@@ -492,55 +495,60 @@ export default function WorkspacePage() {
   }
 
   return (
-    <div className="flex flex-col h-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-950/25 via-slate-950 to-slate-950 text-slate-100">
+    <div className="flex flex-col h-screen bg-[#07090F] text-slate-100 relative overflow-hidden">
+      {/* Subtle Ambient Aura */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_60%_50%_at_50%_-10%,rgba(99,102,241,0.18),transparent)]" />
+
       {/* TOP NAVIGATION & PROJECT STATUS BAR */}
-      <header className="h-14 px-4 py-2.5 border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
+      <header className="relative z-10 h-14 px-4 py-2 border-b border-white/[0.08] bg-[#090C14]/85 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/25 ring-1 ring-white/10">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-indigo-500/25 ring-1 ring-white/20">
               <Cpu className="w-4 h-4 text-white" />
             </div>
             <div>
-              <h1 className="text-sm font-bold tracking-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent leading-none">
+              <h1 className="text-sm font-bold tracking-tight bg-gradient-to-r from-white via-slate-100 to-indigo-200 bg-clip-text text-transparent leading-none">
                 CodeTrace AI
               </h1>
               <p className="text-[10px] text-slate-400 mt-0.5">
-                AST Graph · Flow Tracer · Impact Engine
+                Autonomous Codebase Architect
               </p>
             </div>
           </div>
 
-          <div className="h-5 w-px bg-slate-800 mx-1" />
+          <div className="h-5 w-px bg-white/[0.08] mx-1" />
 
           <button
             type="button"
             onClick={() => setShowDashboardDrawer((s) => !s)}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs transition-colors"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs transition-all"
           >
             <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="font-medium truncate max-w-[220px]">
-              {activeProject ? activeProject.name : "Project Dashboard"}
+            <span className="font-medium truncate max-w-[210px]">
+              {activeProject ? activeProject.name : "Chọn Project"}
             </span>
             <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
           </button>
 
           {activeProject && (
-            <div className="hidden lg:flex items-center gap-2 text-[11px]">
+            <div className="hidden lg:flex items-center gap-2.5 text-[11px]">
               <span
-                className={`px-2 py-0.5 rounded-full border font-medium ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-medium ${
                   activeProject.effective_status === "ready"
                     ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
                     : "bg-amber-500/10 text-amber-300 border-amber-500/30"
                 }`}
               >
-                {activeProject.effective_status === "stale"
-                  ? "Index Stale (New Git Commit)"
-                  : "Index Ready"}
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    activeProject.effective_status === "ready" ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                {activeProject.effective_status === "stale" ? "Stale Index" : "Ready"}
               </span>
-              <span className="text-slate-400">
+              <span className="text-slate-400 font-mono text-[11px]">
                 {activeProject.stats_json?.total_files || 0} files ·{" "}
-                {activeProject.stats_json?.total_symbols || 0} symbols ·{" "}
-                {activeProject.stats_json?.total_edges || 0} graph edges
+                {activeProject.stats_json?.total_symbols || 0} symbols
               </span>
               {activeProject.last_indexed_commit && (
                 <span className="font-mono text-slate-500 flex items-center gap-1">
@@ -552,10 +560,10 @@ export default function WorkspacePage() {
                 type="button"
                 onClick={handleReindex}
                 disabled={reindexing}
-                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white"
-                title="Incremental Re-index"
+                className="p-1.5 rounded-lg hover:bg-white/[0.06] text-slate-400 hover:text-white transition-colors"
+                title="Cập nhật Index (Incremental Re-index)"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${reindexing ? "animate-spin" : ""}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${reindexing ? "animate-spin text-indigo-400" : ""}`} />
               </button>
             </div>
           )}
@@ -813,36 +821,67 @@ export default function WorkspacePage() {
           </div>
 
           {/* CENTER COLUMN (col-span-5): AI AGENT INVESTIGATION & CHAT */}
-          <div className="col-span-5 flex flex-col min-h-0 overflow-hidden bg-slate-950">
-            <div className="flex-1 overflow-y-auto p-4 space-y-5">
+          <div className="col-span-5 flex flex-col min-h-0 overflow-hidden bg-[#07090F]">
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {turns.length === 0 ? (
-                <div className="space-y-5 py-4">
-                  <div className="p-4 rounded-2xl border border-slate-800/90 bg-slate-900/40 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300">
-                      <Bot className="w-4 h-4" />
-                      Autonomous Codebase Investigator Ready
+                <div className="space-y-5 py-2">
+                  {/* Hero Project Snapshot Card */}
+                  <div className="glass-card rounded-2xl p-5 space-y-3.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500/25 to-cyan-500/20 border border-indigo-400/30 flex items-center justify-center">
+                          <Bot className="w-5 h-5 text-indigo-300" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-semibold text-white">
+                            Xin chào! Tôi đã sẵn sàng phân tích{" "}
+                            <span className="text-indigo-300">{activeProject.name}</span>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Đọc trực tiếp mã nguồn bằng AST & 6 công cụ chuyên sâu — mọi kết luận đều có trích dẫn dòng code.
+                          </p>
+                        </div>
+                      </div>
                     </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Ask how an existing feature works, trace data from Database to UI, analyze module dependency impact, or ask which files need modification for a new business requirement.
-                    </p>
+
+                    <div className="grid grid-cols-4 gap-2 pt-1">
+                      {[
+                        { label: "Frontend", val: activeProject.stats_json?.layers?.frontend || 0, cls: "text-sky-300 bg-sky-500/10 border-sky-500/20" },
+                        { label: "Backend", val: activeProject.stats_json?.layers?.backend || 0, cls: "text-indigo-300 bg-indigo-500/10 border-indigo-500/20" },
+                        { label: "Database", val: activeProject.stats_json?.layers?.database || 0, cls: "text-emerald-300 bg-emerald-500/10 border-emerald-500/20" },
+                        { label: "API Routes", val: insights?.endpoints.length || activeProject.stats_json?.total_api_endpoints || 0, cls: "text-amber-300 bg-amber-500/10 border-amber-500/20" },
+                      ].map((stat) => (
+                        <div key={stat.label} className={`px-3 py-2 rounded-xl border ${stat.cls}`}>
+                          <div className="text-[10px] uppercase tracking-wider opacity-80">{stat.label}</div>
+                          <div className="text-base font-bold font-mono mt-0.5">{stat.val}</div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      Try Standard Architecture & Impact Use Cases
+                  {/* Bento Quick-Start Use Cases */}
+                  <div className="space-y-2.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-widest text-slate-500 px-1">
+                      Gợi ý câu hỏi nhanh theo tình huống thực tế
                     </div>
-                    <div className="grid grid-cols-1 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {USE_CASE_PRESETS.map((preset, idx) => (
                         <button
                           key={idx}
                           type="button"
                           onClick={() => handleRunQuery(preset.prompt)}
-                          className="text-left p-3 rounded-xl border border-slate-800/90 bg-slate-900/50 hover:bg-slate-900 hover:border-indigo-500/50 transition-all group"
+                          className={`text-left p-3.5 rounded-2xl border bg-gradient-to-br ${preset.accent} hover:scale-[1.01] transition-all duration-150 group`}
                         >
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300">
-                            {preset.badge}
-                          </span>
-                          <p className="text-xs text-slate-200 mt-1.5 group-hover:text-white">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-black/30">
+                              {preset.badge}
+                            </span>
+                            <Sparkles className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100 transition-opacity" />
+                          </div>
+                          <div className="text-xs font-semibold text-white mt-2">
+                            {preset.title}
+                          </div>
+                          <p className="text-[11px] text-slate-300/90 mt-1 line-clamp-2 leading-relaxed">
                             {preset.prompt}
                           </p>
                         </button>
@@ -857,13 +896,13 @@ export default function WorkspacePage() {
                     <div key={turn.id} className="space-y-3">
                       {/* Developer Prompt Bubble */}
                       <div className="flex justify-end">
-                        <div className="max-w-[88%] rounded-2xl rounded-tr-sm bg-indigo-600 px-3.5 py-2.5 text-xs text-white shadow">
+                        <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2.5 text-xs text-white shadow-lg shadow-indigo-950/50 ring-1 ring-white/15 leading-relaxed">
                           {turn.query}
                         </div>
                       </div>
 
                       {/* Agent Investigation Trace & Response Card */}
-                      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3.5">
+                      <div className="glass-card rounded-2xl p-4 space-y-3.5">
                         {/* Header badges */}
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2">
@@ -1032,33 +1071,35 @@ export default function WorkspacePage() {
               )}
             </div>
 
-            {/* Natural Language Input Box */}
+            {/* Floating Natural Language Input Composer */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 handleRunQuery();
               }}
-              className="p-3 border-t border-slate-800 bg-slate-950/90"
+              className="p-3.5 border-t border-white/[0.07] bg-[#090C14]/90 backdrop-blur-md"
             >
-              <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 focus-within:border-indigo-500">
+              <div className="flex items-center gap-2 rounded-2xl border border-white/[0.1] bg-[#05070B] px-3.5 py-2 shadow-inner focus-within:border-indigo-500/70 focus-within:ring-2 focus-within:ring-indigo-500/15 transition-all">
+                <Sparkles className="w-4 h-4 text-indigo-400/80 shrink-0" />
                 <input
                   type="text"
                   value={queryInput}
                   onChange={(e) => setQueryInput(e.target.value)}
                   disabled={isBusy}
-                  placeholder="Hỏi về luồng nghiệp vụ, truy vết API/DB, hoặc yêu cầu tính năng mới..."
+                  placeholder="Hỏi bất kỳ điều gì về kiến trúc, luồng xử lý, hoặc vị trí cần sửa code..."
                   className="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={isBusy || !queryInput.trim()}
-                  className="p-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition-colors"
+                  className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5 shadow-md shadow-indigo-600/20 transition-all"
                 >
                   {isBusy ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Send className="w-3.5 h-3.5" />
                   )}
+                  <span className="hidden sm:inline">Gửi</span>
                 </button>
               </div>
             </form>

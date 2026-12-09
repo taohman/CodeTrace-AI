@@ -131,15 +131,15 @@ export function VisualInspectorPane({
   });
 
   return (
-    <section className="flex flex-col h-full bg-slate-900/50 border-l border-slate-800">
-      <div className="flex items-center border-b border-slate-800 bg-slate-950/60 px-2 pt-2 gap-1">
+    <section className="flex flex-col h-full bg-[#090C14]/90 border-l border-white/[0.07]">
+      <div className="flex items-center border-b border-white/[0.07] bg-[#06080E]/90 px-3 pt-2.5 gap-1.5">
         <button
           type="button"
           onClick={() => onTabChange("flow")}
-          className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-t-lg border-b-2 transition-colors ${
+          className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-t-xl border-b-2 transition-all ${
             activeTab === "flow"
-              ? "border-indigo-500 text-white bg-slate-900"
-              : "border-transparent text-slate-400 hover:text-slate-200"
+              ? "border-indigo-400 text-white bg-white/[0.04]"
+              : "border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/[0.02]"
           }`}
         >
           <GitBranch className="w-3.5 h-3.5" />
