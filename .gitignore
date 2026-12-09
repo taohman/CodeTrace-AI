@@ -1,0 +1,25 @@
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+backend/.env
+backend/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.faiss
+
+# Node / Frontend
+node_modules/
+frontend/.next/
+frontend/out/
+.next/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

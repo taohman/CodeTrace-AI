@@ -1,0 +1,190 @@
+import {
+  AgentAnalysisResponse,
+  FileDetailResponse,
+  FileSymbolItem,
+  LLMSettingsStatus,
+  PlanStep,
+  ProjectRecord,
+  ToolExecutionRecord,
+  TreeNode,
+} from "@/types/agent";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000/api";
+
+async function handleJson<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export async function fetchProjects(): Promise<ProjectRecord[]> {
+  const data = await handleJson<{ projects: ProjectRecord[] }>(await fetch(`${API_BASE}/projects`));
+  return data.projects;
+}
+
+export async function importSampleProject(): Promise<ProjectRecord> {
+  const data = await handleJson<{ project: ProjectRecord }>(
+    await fetch(`${API_BASE}/projects/sample`, { method: "POST" })
+  );
+  return data.project;
+}
+
+export async function createLocalProject(name: string, local_path: string): Promise<ProjectRecord> {
+  const data = await handleJson<{ project: ProjectRecord }>(
+    await fetch(`${API_BASE}/projects/local`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, local_path }),
+    })
+  );
+  return data.project;
+}
+
+export async function createGitProject(
+  git_url: string,
+  name?: string,
+  branch?: string
+): Promise<ProjectRecord> {
+  const data = await handleJson<{ project: ProjectRecord }>(
+    await fetch(`${API_BASE}/projects/git`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ git_url, name: name || undefined, branch: branch || undefined }),
+    })
+  );
+  return data.project;
+}
+
+export async function uploadZipProject(file: File, name?: string): Promise<ProjectRecord> {
+  const form = new FormData();
+  form.append("file", file);
+  if (name) form.append("name", name);
+  const data = await handleJson<{ project: ProjectRecord }>(
+    await fetch(`${API_BASE}/projects/upload-zip`, {
+      method: "POST",
+      body: form,
+    })
+  );
+  return data.project;
+}
+
+export async function reindexProject(projectId: string, forceFull = false): Promise<ProjectRecord> {
+  const data = await handleJson<{ project: ProjectRecord }>(
+    await fetch(`${API_BASE}/projects/${projectId}/reindex?force_full=${forceFull}`, {
+      method: "POST",
+    })
+  );
+  return data.project;
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  await handleJson(await fetch(`${API_BASE}/projects/${projectId}`, { method: "DELETE" }));
+}
+
+export async function fetchProjectTree(
+  projectId: string
+): Promise<{ tree: TreeNode[]; files: Array<{ relative_path: string; layer: string; language: string }> }> {
+  return handleJson(await fetch(`${API_BASE}/projects/${projectId}/tree`));
+}
+
+export async function fetchProjectFile(projectId: string, path: string): Promise<FileDetailResponse> {
+  return handleJson(
+    await fetch(`${API_BASE}/projects/${projectId}/file?path=${encodeURIComponent(path)}`)
+  );
+}
+
+export async function searchProjectSymbols(
+  projectId: string,
+  query: string,
+  mode: "symbols" | "files" = "symbols"
+): Promise<{ results: FileSymbolItem[] }> {
+  return handleJson(
+    await fetch(
+      `${API_BASE}/projects/${projectId}/search?q=${encodeURIComponent(query)}&mode=${mode}`
+    )
+  );
+}
+
+export async function fetchLLMSettings(): Promise<LLMSettingsStatus> {
+  return handleJson(await fetch(`${API_BASE}/settings/llm`));
+}
+
+export async function saveLLMSettings(payload: {
+  provider: string;
+  gemini_api_key?: string;
+  gemini_model?: string;
+  openai_api_key?: string;
+  openai_base_url?: string;
+  openai_model?: string;
+}): Promise<LLMSettingsStatus> {
+  return handleJson(
+    await fetch(`${API_BASE}/settings/llm`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
+export async function streamAgentQuery(
+  params: {
+    project_id: string;
+    query: string;
+    conversation_id?: string | null;
+  },
+  callbacks: {
+    onStatus?: (stage: string, message: string) => void;
+    onPlan?: (plan: PlanStep[]) => void;
+    onToolCall?: (toolCall: ToolExecutionRecord) => void;
+    onComplete?: (response: AgentAnalysisResponse) => void;
+    onError?: (err: string) => void;
+  }
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/chat/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`Stream request failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() || "";
+
+    for (const block of parts) {
+      const line = block.trim();
+      if (!line.startsWith("data:")) continue;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr) continue;
+      try {
+        const evt = JSON.parse(jsonStr);
+        if (evt.type === "status") {
+          callbacks.onStatus?.(evt.stage, evt.message);
+        } else if (evt.type === "plan") {
+          callbacks.onPlan?.(evt.plan);
+        } else if (evt.type === "tool_call") {
+          callbacks.onToolCall?.(evt.tool_call);
+        } else if (evt.type === "complete") {
+          callbacks.onComplete?.(evt.response);
+        } else if (evt.type === "error") {
+          callbacks.onError?.(evt.message || "Unknown agent error");
+        }
+      } catch {
+        // Ignore malformed partial chunk
+      }
+    }
+  }
+}
