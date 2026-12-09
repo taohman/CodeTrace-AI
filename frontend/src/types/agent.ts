@@ -149,7 +149,12 @@ export interface SourceCitation {
 export interface AgentAnalysisResponse {
   conversation_id: string;
   message_id: string;
-  intent: "FLOW_TRACE" | "FEATURE_MODIFICATION" | "IMPACT_ANALYSIS" | "ARCHITECTURE_OVERVIEW";
+  intent:
+    | "FLOW_TRACE"
+    | "FEATURE_MODIFICATION"
+    | "IMPACT_ANALYSIS"
+    | "ARCHITECTURE_OVERVIEW"
+    | "CONVERSATIONAL";
   reused_cached_flow: boolean;
   plan: PlanStep[];
   tool_calls: ToolExecutionRecord[];

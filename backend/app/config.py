@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     data_dir: Path = DEFAULT_DATA_DIR
     llm_provider: str = "auto"  # "auto" | "gemini" | "openai"
     gemini_api_key: Optional[str] = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     openai_api_key: Optional[str] = None
     openai_base_url: Optional[str] = None
     openai_model: str = "gpt-4o-mini"
@@ -47,7 +47,7 @@ class Settings(BaseSettings):
 class RuntimeLLMConfig(BaseModel):
     provider: str = "auto"
     gemini_api_key: Optional[str] = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     openai_api_key: Optional[str] = None
     openai_base_url: Optional[str] = None
     openai_model: str = "gpt-4o-mini"

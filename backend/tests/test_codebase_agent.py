@@ -196,6 +196,18 @@ def test_6_mermaid_validity_and_anti_hallucination(isolated_env):
     assert len(alien_resp.citations) == 0
     assert "UNVERIFIED" in alien_resp.answer_markdown
 
+    # Conversational greeting should not trigger UNVERIFIED codebase error
+    hi_resp = orchestrator.run_query("hi")
+    assert hi_resp.intent == "CONVERSATIONAL"
+    assert len(hi_resp.tool_calls) == 0
+    assert "CodeTrace AI Agent" in hi_resp.answer_markdown
+
+    # Project overview question should trigger ARCHITECTURE_OVERVIEW
+    overview_resp = orchestrator.run_query("dự án này đang làm về cái j?")
+    assert overview_resp.intent == "ARCHITECTURE_OVERVIEW"
+    assert overview_resp.execution_flow is not None
+    assert len(overview_resp.execution_flow.nodes) >= 1
+
 
 def test_7_knowledge_cache_and_incremental_invalidation(isolated_env):
     pid = isolated_env["project_id"]

@@ -212,7 +212,7 @@ export function LLMSettingsModal({
 }: LLMSettingsModalProps) {
   const [provider, setProvider] = useState(initialStatus?.provider || "auto");
   const [geminiKey, setGeminiKey] = useState("");
-  const [geminiModel, setGeminiModel] = useState(initialStatus?.gemini_model || "gemini-2.5-flash");
+  const [geminiModel, setGeminiModel] = useState(initialStatus?.gemini_model || "gemini-3.5-flash-lite");
   const [openaiKey, setOpenaiKey] = useState("");
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState(initialStatus?.openai_base_url || "");
   const [openaiModel, setOpenaiModel] = useState(initialStatus?.openai_model || "gpt-4o-mini");
@@ -288,7 +288,7 @@ export function LLMSettingsModal({
               type="text"
               value={geminiModel}
               onChange={(e) => setGeminiModel(e.target.value)}
-              placeholder="gemini-2.5-flash"
+              placeholder="gemini-3.5-flash-lite"
               className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-800 text-white font-mono"
             />
           </div>

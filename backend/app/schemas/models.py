@@ -81,7 +81,13 @@ class ChangeImpactReport(BaseModel):
 class AgentAnalysisResponse(BaseModel):
     conversation_id: str
     message_id: str
-    intent: Literal["FLOW_TRACE", "FEATURE_MODIFICATION", "IMPACT_ANALYSIS", "ARCHITECTURE_OVERVIEW"]
+    intent: Literal[
+        "FLOW_TRACE",
+        "FEATURE_MODIFICATION",
+        "IMPACT_ANALYSIS",
+        "ARCHITECTURE_OVERVIEW",
+        "CONVERSATIONAL",
+    ]
     reused_cached_flow: bool = False
     plan: List[PlanStep] = Field(default_factory=list)
     tool_calls: List[ToolExecutionRecord] = Field(default_factory=list)

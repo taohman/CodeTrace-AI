@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, TypedDict
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, StateGraph
 
 from app.agent.mermaid_compiler import compile_mermaid_diagram
@@ -26,7 +26,13 @@ from app.schemas.models import (
 )
 from app.tools.code_tools import CodebaseToolkit
 
-IntentType = Literal["FLOW_TRACE", "FEATURE_MODIFICATION", "IMPACT_ANALYSIS", "ARCHITECTURE_OVERVIEW"]
+IntentType = Literal[
+    "FLOW_TRACE",
+    "FEATURE_MODIFICATION",
+    "IMPACT_ANALYSIS",
+    "ARCHITECTURE_OVERVIEW",
+    "CONVERSATIONAL",
+]
 EventCallback = Optional[Callable[[Dict[str, Any]], None]]
 
 
@@ -50,6 +56,8 @@ class AgentGraphState(TypedDict, total=False):
     upstream_edges: List[Dict[str, Any]]
     read_snippets: Dict[str, Dict[str, Any]]
     git_insights: Dict[str, Any]
+    llm_custom_plan: List[Dict[str, Any]]
+    llm_direct_answer: Optional[str]
     execution_flow: Dict[str, Any]
     change_impact: Optional[Dict[str, Any]]
     citations: List[Dict[str, Any]]
@@ -78,7 +86,17 @@ def _extract_code_identifiers(query: str) -> List[str]:
 
 
 def classify_developer_intent(query: str) -> IntentType:
-    q = _strip_vi(query)
+    q = _strip_vi(query).strip()
+    q_clean = re.sub(r"[!?.,:;]+", "", q).strip()
+
+    # Conversational greetings / short acknowledgements
+    greetings = {
+        "hi", "hello", "hey", "yo", "alo", "xin chao", "chao", "chao ban",
+        "chao ad", "hi agent", "hello agent", "thanks", "thank you", "cam on",
+        "ok", "oke", "okay", "test", "ping",
+    }
+    if q_clean in greetings or (len(q_clean.split()) <= 2 and any(q_clean.startswith(g) for g in ("hi ", "hello ", "chao "))):
+        return "CONVERSATIONAL"
 
     # Use Case 2: New feature / modification location
     mod_patterns = [
@@ -98,10 +116,15 @@ def classify_developer_intent(query: str) -> IntentType:
     if any(p in q for p in impact_patterns):
         return "IMPACT_ANALYSIS"
 
-    # Architecture overview
+    # Architecture & Project Overview ("what does this project do?", "project structure", etc.)
     arch_patterns = [
         "kien truc tong the", "tong quan du an", "cau truc du an",
-        "overall architecture", "project structure", "tech stack",
+        "du an nay lam ve", "du an nay la gi", "du an lam ve", "du an nay dung de",
+        "du an nay dang lam", "du an dang lam", "du an la gi", "du an dung de",
+        "codebase nay", "he thong nay lam", "he thong dang lam", "mo ta du an",
+        "gioi thieu du an", "project nay", "what does this project", "what is this project",
+        "what is the project", "about this project", "explain this codebase",
+        "summarize this project", "overall architecture", "project structure", "tech stack",
     ]
     if any(p in q for p in arch_patterns) and not _extract_code_identifiers(query):
         return "ARCHITECTURE_OVERVIEW"
@@ -191,7 +214,14 @@ class CodebaseUnderstandingOrchestrator:
         workflow.add_node("synthesize_output", self._node_synthesize)
 
         workflow.set_entry_point("analyze_intent")
-        workflow.add_edge("analyze_intent", "check_knowledge_cache")
+        workflow.add_conditional_edges(
+            "analyze_intent",
+            lambda s: "synthesize_output" if s.get("intent") == "CONVERSATIONAL" else "check_knowledge_cache",
+            {
+                "synthesize_output": "synthesize_output",
+                "check_knowledge_cache": "check_knowledge_cache",
+            },
+        )
         workflow.add_conditional_edges(
             "check_knowledge_cache",
             lambda s: "synthesize_output" if s.get("reused_cached_flow") else "build_plan",
@@ -218,11 +248,58 @@ class CodebaseUnderstandingOrchestrator:
     # -------------------------------------------------------------------------
     def _node_analyze_intent(self, state: AgentGraphState) -> Dict[str, Any]:
         query = state["query"]
-        intent = classify_developer_intent(query)
         explicit_ids = _extract_code_identifiers(query)
-
-        # Incorporate conversation history if the follow-up question refers to previous topic
         history_ctx = state.get("history_context", "")
+
+        intent = classify_developer_intent(query)
+        llm_custom_plan: List[Dict[str, Any]] = []
+        llm, _ = _build_llm_client()
+
+        if llm is not None:
+            try:
+                cls_prompt = (
+                    "You are an AI Codebase Architect. Classify the developer's message into ONE intent:\n"
+                    "- CONVERSATIONAL: greetings, thanks, casual chat not asking about the codebase\n"
+                    "- ARCHITECTURE_OVERVIEW: asking what the project does, overall architecture, tech stack, or structure\n"
+                    "- FLOW_TRACE: asking how an existing feature or data flow works across layers\n"
+                    "- FEATURE_MODIFICATION: asking which files/functions to edit to add or change a feature\n"
+                    "- IMPACT_ANALYSIS: asking what modules/callers are affected if a class/function/file changes\n\n"
+                    "Return ONLY valid JSON: "
+                    '{"intent": "...", "plan_steps": ["step 1 in Vietnamese", "step 2", "step 3"]}'
+                )
+                cls_resp = llm.invoke(
+                    [
+                        SystemMessage(content=cls_prompt),
+                        HumanMessage(content=f"Message: {query}\nRecent context: {history_ctx[:200]}"),
+                    ]
+                )
+                raw = cls_resp.content
+                txt = (
+                    "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in raw)
+                    if isinstance(raw, list)
+                    else str(raw or "")
+                )
+                m = re.search(r"\{.*\}", txt, re.DOTALL)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    cand_intent = parsed.get("intent")
+                    if cand_intent in {
+                        "CONVERSATIONAL",
+                        "ARCHITECTURE_OVERVIEW",
+                        "FLOW_TRACE",
+                        "FEATURE_MODIFICATION",
+                        "IMPACT_ANALYSIS",
+                    }:
+                        intent = cand_intent
+                    raw_steps = parsed.get("plan_steps") or []
+                    for idx, st in enumerate(raw_steps[:4], 1):
+                        if isinstance(st, str) and st.strip():
+                            llm_custom_plan.append(
+                                PlanStep(id=f"p{idx}", title=st.strip(), status="pending").model_dump()
+                            )
+            except Exception:
+                pass
+
         focus_terms = query
         if len(query.split()) <= 9 and history_ctx and not explicit_ids:
             focus_terms = f"{query} ({history_ctx[:140]})"
@@ -237,6 +314,8 @@ class CodebaseUnderstandingOrchestrator:
             "iteration": 0,
             "max_iterations": 2,
             "reused_cached_flow": False,
+            "llm_custom_plan": llm_custom_plan,
+            "llm_direct_answer": None,
             "discovered_symbols": [],
             "discovered_files": [],
             "traversed_edges": [],
@@ -288,6 +367,11 @@ class CodebaseUnderstandingOrchestrator:
     # NODE 3: DYNAMIC INVESTIGATION PLANNER
     # -------------------------------------------------------------------------
     def _node_build_plan(self, state: AgentGraphState) -> Dict[str, Any]:
+        if state.get("llm_custom_plan"):
+            plan_dicts = [dict(p) for p in state["llm_custom_plan"]]
+            self._emit("plan", {"plan": plan_dicts})
+            return {"plan": plan_dicts}
+
         intent = state["intent"]
         if intent == "FLOW_TRACE":
             steps = [
@@ -313,9 +397,9 @@ class CodebaseUnderstandingOrchestrator:
             ]
         else:
             steps = [
-                PlanStep(id="p1", title="Quét cấu trúc file và phân tầng Frontend / Backend / Database", target_layer="shared"),
-                PlanStep(id="p2", title="Xác định danh sách API Routes và Frontend Services kết nối", target_layer="backend"),
-                PlanStep(id="p3", title="Tổng hợp Domain Services, Repositories và Database Models", target_layer="database"),
+                PlanStep(id="p1", title="Đọc README & cấu hình để xác định mục tiêu và Tech Stack dự án", target_layer="config"),
+                PlanStep(id="p2", title="Quét cấu trúc module theo tầng & các API Endpoints chính", target_layer="backend"),
+                PlanStep(id="p3", title="Tổng hợp các thành phần xử lý cốt lõi trong source code", target_layer="shared"),
             ]
 
         plan_dicts = [s.model_dump() for s in steps]
@@ -339,23 +423,56 @@ class CodebaseUnderstandingOrchestrator:
         read_snippets = dict(state.get("read_snippets", {}))
         git_insights = dict(state.get("git_insights", {}))
 
-        # Check anti-hallucination threshold: only keep symbols with meaningful lexical/semantic match
+        # True Autonomous LLM Tool-Calling Loop when an LLM (Gemini / OpenAI) is active
+        llm, _ = _build_llm_client()
+        if llm is not None and iteration == 1:
+            llm_out = self._run_autonomous_llm_investigation(
+                llm=llm,
+                state=state,
+                plan=plan,
+                discovered_symbols=discovered_symbols,
+                discovered_files=discovered_files,
+                traversed_edges=traversed_edges,
+                upstream_edges=upstream_edges,
+                read_snippets=read_snippets,
+                git_insights=git_insights,
+            )
+            if llm_out is not None:
+                return llm_out
+
+        # Deterministic AST-Graph Investigation fallback (used when no LLM key is configured)
         if iteration == 1:
             if intent == "ARCHITECTURE_OVERVIEW":
+                readme_files = self.toolkit.file_search("README", mode="path", top_k=3)["results"]
                 fe_files = self.toolkit.file_search("component service api", layer_filter="frontend", top_k=8)["results"]
-                be_files = self.toolkit.file_search("route controller service repository", layer_filter="backend", top_k=12)["results"]
-                db_syms = self.toolkit.symbol_search("Model", symbol_kinds=["model", "class"], layer_filter="database", top_k=10)["results"]
+                be_files = self.toolkit.file_search("route controller service app main graph", layer_filter="backend", top_k=12)["results"]
+                core_syms = self.toolkit.symbol_search("app main router service model", top_k=12)["results"]
                 bridges = self.toolkit.dependency_analyzer("/api/", direction="api_bridge")
                 self._flush_new_tool_events()
 
-                discovered_files.extend(fe_files + be_files)
-                discovered_symbols.extend(db_syms)
+                # Read README.md and top entrypoints to accurately summarize what the project does
+                for rf in readme_files[:1]:
+                    snip = self.toolkit.code_reader(rf["relative_path"], start_line=1, end_line=80)
+                    self._flush_new_tool_events()
+                    if "numbered_code" in snip:
+                        read_snippets[rf["relative_path"]] = snip
+
+                for bf in (be_files + fe_files)[:3]:
+                    fp = bf["relative_path"]
+                    if fp not in read_snippets:
+                        snip = self.toolkit.code_reader(fp, start_line=1, end_line=60)
+                        self._flush_new_tool_events()
+                        if "numbered_code" in snip:
+                            read_snippets[fp] = snip
+
+                discovered_files.extend(readme_files + fe_files + be_files)
+                discovered_symbols.extend(core_syms)
                 traversed_edges.extend(bridges.get("http_bridges", []))
 
-                for sym in db_syms[:3]:
-                    up = self.toolkit.dependency_analyzer(sym["qualified_name"], direction="upstream_callers", max_depth=3)
+                for sym in core_syms[:3]:
+                    down = self.toolkit.dependency_analyzer(sym["qualified_name"], direction="downstream_callees", max_depth=2)
                     self._flush_new_tool_events()
-                    traversed_edges.extend(up.get("edges", []))
+                    traversed_edges.extend(down.get("edges", []))
 
                 for p in plan:
                     p["status"] = "verified"
@@ -545,6 +662,212 @@ class CodebaseUnderstandingOrchestrator:
             "git_insights": git_insights,
         }
 
+    def _run_autonomous_llm_investigation(
+        self,
+        llm: Any,
+        state: AgentGraphState,
+        plan: List[Dict[str, Any]],
+        discovered_symbols: List[Dict[str, Any]],
+        discovered_files: List[Dict[str, Any]],
+        traversed_edges: List[Dict[str, Any]],
+        upstream_edges: List[Dict[str, Any]],
+        read_snippets: Dict[str, Dict[str, Any]],
+        git_insights: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Executes a genuine multi-turn LLM Tool-Calling ReAct loop over the 6 codebase tools."""
+        try:
+            with db_session(self.db_path) as conn:
+                proj = row_to_dict(
+                    conn.execute("SELECT * FROM projects WHERE id = ?", (self.project_id,)).fetchone()
+                )
+                sample_files = [
+                    f"{r['relative_path']} [{r['layer']}]"
+                    for r in conn.execute(
+                        "SELECT relative_path, layer FROM files WHERE project_id = ? ORDER BY relative_path LIMIT 45",
+                        (self.project_id,),
+                    ).fetchall()
+                ]
+
+            proj_name = proj["name"] if proj else self.project_id
+            stats = proj.get("stats_json", {}) if proj else {}
+            tech = proj.get("tech_stack_summary", {}) if proj else {}
+
+            lc_tools = self.toolkit.as_langchain_tools()
+            tool_map = {t.name: t for t in lc_tools}
+            llm_with_tools = llm.bind_tools(lc_tools)
+
+            sys_prompt = (
+                "Bạn là Senior Software Architect & Autonomous Codebase Understanding Agent.\n"
+                "Nhiệm vụ của bạn là chủ động sử dụng các công cụ được cung cấp để ĐỌC và PHÂN TÍCH codebase thực tế, "
+                "sau đó trả lời chính xác câu hỏi của Developer bằng tiếng Việt.\n\n"
+                "CHIẾN LƯỢC ĐIỀU TRA BẮT BUỘC:\n"
+                "1. Nếu hỏi dự án làm về cái gì / tổng quan: hãy dùng `code_reader` đọc `README.md` (nếu có) và đọc các file entrypoint/route/agent chính để hiểu đúng nghiệp vụ.\n"
+                "2. Nếu hỏi luồng xử lý: dùng `symbol_search` / `file_search` -> `dependency_analyzer(downstream_callees / api_bridge)` -> `code_reader` đọc từng hàm.\n"
+                "3. Nếu hỏi vị trí cần sửa code hoặc phân tích tác động: dùng `dependency_analyzer(upstream_callers)` + `code_reader` + `git_analyzer` rồi phân loại rõ `MUST CHANGE`, `SHOULD CHECK`, `OPTIONAL`.\n"
+                "4. TUYỆT ĐỐI KHÔNG tự bịa tên file, function hay hành vi không có trong kết quả tool. Mọi nhận định phải kèm trích dẫn `file_path:L<start>-L<end>`.\n"
+                "5. Nếu tính năng được hỏi hoàn toàn không tồn tại trong codebase, hãy trả lời rõ trạng thái `UNVERIFIED / NOT PRESENT IN CODEBASE`.\n\n"
+                f"Dự án hiện tại: {proj_name} | Stats: {json.dumps(stats, ensure_ascii=False)} | Tech: {json.dumps(tech, ensure_ascii=False)}\n"
+                f"Danh sách file tiêu biểu trong repo:\n" + "\n".join(f"- {fp}" for fp in sample_files)
+            )
+
+            messages: List[Any] = [
+                SystemMessage(content=sys_prompt),
+                HumanMessage(
+                    content=(
+                        f"Câu hỏi của Developer: {state['query']}\n"
+                        f"Intent dự kiến: {state['intent']}\n"
+                        + (f"Ngữ cảnh trước đó: {state.get('history_context')}\n" if state.get("history_context") else "")
+                    )
+                ),
+            ]
+
+            def extract_text(raw_content: Any) -> str:
+                if isinstance(raw_content, list):
+                    return "\n".join(
+                        b.get("text", "") if isinstance(b, dict) else str(b)
+                        for b in raw_content
+                    ).strip()
+                return str(raw_content or "").strip()
+
+            final_answer = ""
+            seen_sym_ids: Set[str] = set()
+            seen_edge_ids: Set[str] = set()
+            seen_up_ids: Set[str] = set()
+
+            for round_idx in range(6):
+                self._emit(
+                    "status",
+                    {
+                        "stage": "llm_investigate",
+                        "message": f"LLM reasoning & tool calling (step {round_idx + 1})...",
+                    },
+                )
+                ai_msg = llm_with_tools.invoke(messages)
+                messages.append(ai_msg)
+
+                tool_calls = getattr(ai_msg, "tool_calls", None) or []
+                if not tool_calls:
+                    final_answer = extract_text(ai_msg.content)
+                    break
+
+                for tc in tool_calls:
+                    t_name = tc.get("name", "")
+                    t_args = tc.get("args", {}) or {}
+                    t_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                    tool_obj = tool_map.get(t_name)
+                    if tool_obj is None:
+                        t_result: Any = {"error": f"Unknown tool: {t_name}"}
+                    else:
+                        try:
+                            t_result = tool_obj.invoke(t_args)
+                        except Exception as exc:
+                            t_result = {"error": str(exc)}
+
+                    self._flush_new_tool_events()
+
+                    # Harvest structured graph evidence from tool outputs for Mermaid & Impact UI
+                    if isinstance(t_result, dict):
+                        if t_name == "file_search":
+                            discovered_files.extend(t_result.get("results", []))
+                        elif t_name == "symbol_search":
+                            for s in t_result.get("results", []):
+                                sid = s.get("symbol_id") or s.get("qualified_name")
+                                if sid and sid not in seen_sym_ids:
+                                    seen_sym_ids.add(sid)
+                                    discovered_symbols.append(s)
+                        elif t_name == "dependency_analyzer":
+                            direction = t_result.get("direction")
+                            for seed in t_result.get("seed_symbols", []):
+                                sid = seed.get("symbol_id") or seed.get("qualified_name")
+                                if sid and sid not in seen_sym_ids:
+                                    seen_sym_ids.add(sid)
+                                    discovered_symbols.append(seed)
+                            for ed in t_result.get("edges", []):
+                                eid = ed.get("id")
+                                if direction == "upstream_callers":
+                                    if eid and eid not in seen_up_ids:
+                                        seen_up_ids.add(eid)
+                                        upstream_edges.append(ed)
+                                else:
+                                    if eid and eid not in seen_edge_ids:
+                                        seen_edge_ids.add(eid)
+                                        traversed_edges.append(ed)
+                            for hb in t_result.get("http_bridges", []):
+                                traversed_edges.append(hb)
+                        elif t_name == "code_reader" and "numbered_code" in t_result:
+                            read_snippets[t_result["relative_path"]] = t_result
+                        elif t_name == "git_analyzer" and t_result.get("commits"):
+                            git_insights = t_result
+
+                    messages.append(
+                        ToolMessage(
+                            content=json.dumps(t_result, ensure_ascii=False)[:10000],
+                            tool_call_id=t_id,
+                        )
+                    )
+
+            if not final_answer:
+                synth_msg = llm.invoke(
+                    messages
+                    + [
+                        HumanMessage(
+                            content="Hãy tổng hợp ngay câu trả lời hoàn chỉnh bằng tiếng Việt dựa trên toàn bộ source code và kết quả tool bạn vừa đọc."
+                        )
+                    ]
+                )
+                final_answer = extract_text(synth_msg.content)
+
+            if not final_answer:
+                return None
+
+            # Ensure Execution Flow & Dependency Graph tabs are populated even if LLM only used code_reader/file_search
+            if state["intent"] in {"FLOW_TRACE", "FEATURE_MODIFICATION", "IMPACT_ANALYSIS"} and "UNVERIFIED" not in final_answer:
+                if not discovered_symbols:
+                    for layer in ("frontend", "backend", "database"):
+                        discovered_symbols.extend(
+                            self.toolkit.symbol_search(state["focus_terms"], layer_filter=layer, top_k=4)["results"]
+                        )
+                    self._flush_new_tool_events()
+
+                if state["intent"] == "IMPACT_ANALYSIS" and not upstream_edges and discovered_symbols:
+                    seed_name = (state.get("explicit_identifiers") or [discovered_symbols[0]["qualified_name"]])[0]
+                    up_res = self.toolkit.dependency_analyzer(seed_name, direction="upstream_callers", max_depth=4)
+                    self._flush_new_tool_events()
+                    upstream_edges.extend(up_res.get("edges", []))
+                elif not any(e.get("to_layer") == "database" or e.get("relation_type") == "USES_MODEL" for e in traversed_edges):
+                    fe_seed = next(
+                        (s for s in discovered_symbols if s.get("layer") == "frontend" and s.get("kind") == "component"),
+                        next((s for s in discovered_symbols if s.get("layer") == "frontend"), discovered_symbols[0] if discovered_symbols else None),
+                    )
+                    if fe_seed:
+                        down_res = self.toolkit.dependency_analyzer(
+                            fe_seed["qualified_name"], direction="downstream_callees", max_depth=6
+                        )
+                        self._flush_new_tool_events()
+                        for ed in down_res.get("edges", []):
+                            if ed.get("id") not in seen_edge_ids:
+                                seen_edge_ids.add(ed["id"])
+                                traversed_edges.append(ed)
+
+            is_unverified = "UNVERIFIED" in final_answer
+            for p in plan:
+                p["status"] = "unverified" if is_unverified else "verified"
+            self._emit("plan", {"plan": plan})
+
+            return {
+                "iteration": 1,
+                "plan": plan,
+                "discovered_symbols": discovered_symbols,
+                "discovered_files": discovered_files,
+                "traversed_edges": traversed_edges,
+                "upstream_edges": upstream_edges,
+                "read_snippets": read_snippets,
+                "git_insights": git_insights,
+                "llm_direct_answer": final_answer,
+            }
+        except Exception:
+            return None
+
     def _verify_query_relevance(
         self,
         query: str,
@@ -589,6 +912,8 @@ class CodebaseUnderstandingOrchestrator:
     # NODE 5: EVIDENCE & COMPLETENESS VERIFIER
     # -------------------------------------------------------------------------
     def _node_verify(self, state: AgentGraphState) -> Dict[str, Any]:
+        if state.get("llm_direct_answer"):
+            return {"needs_more_evidence": False}
         iteration = state.get("iteration", 1)
         max_iter = state.get("max_iterations", 2)
         edges = state.get("traversed_edges", [])
@@ -640,6 +965,16 @@ class CodebaseUnderstandingOrchestrator:
             }
 
         intent = state["intent"]
+        if intent == "CONVERSATIONAL":
+            answer_md = self._build_conversational_reply(state["query"])
+            return {
+                "execution_flow": None,
+                "change_impact": None,
+                "citations": [],
+                "answer_markdown": answer_md,
+                "llm_mode": llm_mode,
+            }
+
         flow_graph = self._assemble_execution_flow(state)
         citations = self._collect_verified_citations(state, flow_graph)
         impact_report: Optional[ChangeImpactReport] = None
@@ -1042,6 +1377,9 @@ class CodebaseUnderstandingOrchestrator:
         citations: List[SourceCitation],
         llm: Optional[Any],
     ) -> str:
+        if state.get("llm_direct_answer"):
+            return str(state["llm_direct_answer"])
+
         # Handle unverified / absent feature strictly without hallucination
         if not flow.nodes and not citations:
             return (
@@ -1095,11 +1433,18 @@ class CodebaseUnderstandingOrchestrator:
                     f"Trích đoạn Source Code thực tế:\n" + "\n\n".join(snippets_digest)
                 )
                 resp = llm.invoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_ctx)])
-                content = resp.content if isinstance(resp.content, str) else str(resp.content)
+                raw_content = resp.content
+                if isinstance(raw_content, list):
+                    content = "\n".join(
+                        b.get("text", "") if isinstance(b, dict) else str(b)
+                        for b in raw_content
+                    )
+                else:
+                    content = str(raw_content or "")
                 if content and len(content.strip()) > 60:
                     return content.strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                state["llm_mode"] = f"graph_deterministic (LLM error: {type(exc).__name__})"
 
         # Deterministic, citation-backed technical synthesis (100% grounded in AST & read code)
         sections: List[str] = []
@@ -1181,13 +1526,107 @@ class CodebaseUnderstandingOrchestrator:
                     sections.append(f"- {t}")
 
         else:
-            sections.append("### Tổng Quan Kiến Trúc Dự Án Từ Source Code Thực Tế")
+            with db_session(self.db_path) as conn:
+                proj = row_to_dict(
+                    conn.execute("SELECT * FROM projects WHERE id = ?", (self.project_id,)).fetchone()
+                )
+            proj_name = proj["name"] if proj else "Dự án hiện tại"
+            stats = proj.get("stats_json", {}) if proj else {}
+            tech = proj.get("tech_stack_summary", {}) if proj else {}
+            langs = ", ".join(tech.get("primary_languages") or list((stats.get("languages") or {}).keys()))
+            frameworks = ", ".join(tech.get("frameworks") or [])
+            layers_map = stats.get("layers") or {}
+
+            sections.append(f"### Tổng Quan Dự Án: {proj_name}")
             sections.append(
-                f"Hệ thống đã phân tích **{len(flow.nodes)} thành phần cốt lõi** và **{len(flow.edges)} liên kết xuyên tầng** "
-                "giữa Frontend, Backend và Database. Xem tab **Execution Flow** bên cạnh để tương tác trực tiếp với sơ đồ kiến trúc Mermaid."
+                f"- **Quy mô đã index:** `{stats.get('total_files', 0)}` files, `{stats.get('total_symbols', 0)}` symbols, "
+                f"`{stats.get('total_edges', 0)}` graph edges.\n"
+                f"- **Ngôn ngữ & Stack:** {langs or 'Đang phân tích'}"
+                + (f" ({frameworks})" if frameworks else "")
+                + f"\n- **Phân bổ tầng:** Frontend (`{layers_map.get('frontend', 0)}`), Backend (`{layers_map.get('backend', 0)}`), "
+                f"Database (`{layers_map.get('database', 0)}`), Tests (`{layers_map.get('test', 0)}`)."
             )
-            for n in flow.nodes[:12]:
-                sections.append(f"- `[{n.layer.upper()}]` **`{n.symbol_name}`** — `{n.file_path}:L{n.start_line}-L{n.end_line}`")
+
+            # Extract clean prose/bullet description from README (skip code blocks & Mermaid syntax)
+            for fp, snip in state.get("read_snippets", {}).items():
+                if fp.lower().endswith("readme.md"):
+                    in_code_block = False
+                    title_line = ""
+                    prose_lines: List[str] = []
+                    for raw_ln in snip.get("numbered_code", "").splitlines():
+                        ln = re.sub(r"^L\d+\s*\|\s*", "", raw_ln).strip()
+                        if ln.startswith("```"):
+                            in_code_block = not in_code_block
+                            continue
+                        if in_code_block or not ln:
+                            continue
+                        if ln.startswith("![") or ln.startswith("---") or ln.startswith("<") or "-->" in ln:
+                            continue
+                        if ln.startswith("# "):
+                            if not title_line:
+                                title_line = ln.lstrip("# ").strip()
+                            continue
+                        if ln.startswith("#"):
+                            low_h = ln.lower()
+                            if prose_lines and any(k in low_h for k in ("setup", "install", "getting started", "usage", "cài đặt", "chạy")):
+                                break
+                            continue
+                        prose_lines.append(ln)
+                        if len(prose_lines) >= 4:
+                            break
+                    if title_line or prose_lines:
+                        desc_block = []
+                        if title_line:
+                            desc_block.append(f"**{title_line}**")
+                        desc_block.extend(prose_lines)
+                        sections.append(f"#### Mục Tiêu Dự Án (theo `{fp}`)\n" + "\n".join(desc_block))
+                    break
+
+            # Show exposed API endpoints if present in index
+            with db_session(self.db_path) as conn:
+                api_rows = conn.execute(
+                    """
+                    SELECT a.http_method, a.raw_path, f.relative_path, a.line_number
+                    FROM api_endpoints a
+                    JOIN files f ON f.id = a.file_id
+                    WHERE a.project_id = ? AND a.direction = 'EXPOSED_BACKEND'
+                    ORDER BY f.relative_path, a.line_number
+                    LIMIT 12
+                    """,
+                    (self.project_id,),
+                ).fetchall()
+                non_cfg_syms = conn.execute(
+                    """
+                    SELECT s.qualified_name, s.kind, s.start_line, s.end_line, s.docstring, f.relative_path, f.layer
+                    FROM symbols s
+                    JOIN files f ON f.id = s.file_id
+                    WHERE s.project_id = ? AND f.layer IN ('frontend', 'backend', 'database')
+                      AND f.relative_path NOT LIKE '%config%'
+                    ORDER BY
+                      CASE s.kind WHEN 'route' THEN 1 WHEN 'component' THEN 2 WHEN 'model' THEN 3 WHEN 'class' THEN 4 ELSE 5 END,
+                      f.relative_path, s.start_line
+                    LIMIT 12
+                    """,
+                    (self.project_id,),
+                ).fetchall()
+
+            if api_rows:
+                sections.append("#### Các API Endpoints Chính")
+                for ep in api_rows:
+                    sections.append(
+                        f"- `{ep['http_method']} {ep['raw_path']}` — `{ep['relative_path']}:L{ep['line_number']}`"
+                    )
+
+            sections.append("#### Các Thành Phần Xử Lý Cốt Lõi Trong Source Code")
+            if non_cfg_syms:
+                for s in non_cfg_syms:
+                    doc = f" — {s['docstring'].splitlines()[0][:100]}" if s["docstring"] else ""
+                    sections.append(
+                        f"- `[{s['layer'].upper()}]` **`{s['qualified_name']}`** (`{s['kind']}` · `{s['relative_path']}:L{s['start_line']}-L{s['end_line']}`){doc}"
+                    )
+            else:
+                for n in flow.nodes[:12]:
+                    sections.append(f"- `[{n.layer.upper()}]` **`{n.symbol_name}`** — `{n.file_path}:L{n.start_line}-L{n.end_line}`")
 
         if flow.unverified_notes:
             sections.append("#### Lưu Ý / Phần Chưa Xác Minh")
@@ -1195,6 +1634,23 @@ class CodebaseUnderstandingOrchestrator:
                 sections.append(f"- {note}")
 
         return "\n\n".join(sections)
+
+    def _build_conversational_reply(self, query: str) -> str:
+        with db_session(self.db_path) as conn:
+            proj = row_to_dict(
+                conn.execute("SELECT * FROM projects WHERE id = ?", (self.project_id,)).fetchone()
+            )
+        proj_name = proj["name"] if proj else "dự án hiện tại"
+        stats = proj.get("stats_json", {}) if proj else {}
+        return (
+            f"Chào bạn! Tôi là **CodeTrace AI Agent**, hiện đang kết nối với codebase **{proj_name}** "
+            f"(`{stats.get('total_files', 0)}` files · `{stats.get('total_symbols', 0)}` symbols đã được lập chỉ mục).\n\n"
+            "Bạn có thể hỏi tôi theo các tình huống thực tế như:\n"
+            "- **Tổng quan kiến trúc:** *\"Dự án này đang làm về cái gì?\"* hoặc *\"Kiến trúc tổng thể của dự án như thế nào?\"*\n"
+            "- **Truy vết luồng xử lý:** *\"Luồng đăng nhập / xử lý chính đang hoạt động như thế nào?\"*\n"
+            "- **Tìm vị trí sửa code:** *\"Tôi muốn bổ sung chức năng X, cần chỉnh sửa những file nào?\"*\n"
+            "- **Phân tích tác động:** *\"Nếu thay đổi `<TênClass/Function>` thì những module nào bị ảnh hưởng?\"*"
+        )
 
     def _save_verified_flow(self, feature_key: str, flow: ExecutionFlowGraph, summary: str) -> None:
         with db_session(self.db_path) as conn:
@@ -1243,6 +1699,8 @@ class CodebaseUnderstandingOrchestrator:
         query: str,
         conversation_id: Optional[str] = None,
     ) -> AgentAnalysisResponse:
+        self.toolkit.execution_log.clear()
+        self._last_emitted_tool_idx = 0
         now = utc_now_iso()
         history_context = ""
 
