@@ -377,6 +377,70 @@ def search_project_codebase(
     return toolkit.symbol_search(q, layer_filter=layer, top_k=25)
 
 
+@router.get("/projects/{project_id}/insights")
+def get_project_insights(project_id: str) -> Dict[str, Any]:
+    """Returns API endpoint catalog, high-blast-radius symbol hotspots, and recent Git activity."""
+    with db_session() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        endpoints = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.id, a.direction, a.http_method, a.raw_path, a.normalized_path,
+                       a.line_number, f.relative_path, f.layer,
+                       s.qualified_name AS symbol_name
+                FROM api_endpoints a
+                JOIN files f ON f.id = a.file_id
+                LEFT JOIN symbols s ON s.id = a.symbol_id
+                WHERE a.project_id = ?
+                ORDER BY a.direction, a.normalized_path, a.http_method
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
+        # Blast-radius hotspots: symbols with the most incoming dependency edges
+        hotspots = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT s.qualified_name, s.kind, s.start_line, s.end_line,
+                       f.relative_path, f.layer,
+                       COUNT(e.id) AS incoming_refs
+                FROM edges e
+                JOIN symbols s ON s.id = e.target_symbol_id
+                JOIN files f ON f.id = s.file_id
+                WHERE e.project_id = ? AND e.relation_type != 'IMPORTS'
+                GROUP BY s.id
+                ORDER BY incoming_refs DESC
+                LIMIT 12
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
+    # Mark which FE/BE endpoints are bridged across layers
+    fe_norms = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "CONSUMED_FRONTEND"}
+    be_norms = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "EXPOSED_BACKEND"}
+    for ep in endpoints:
+        key = (ep["normalized_path"], ep["http_method"])
+        ep["is_bridged"] = (
+            key in be_norms if ep["direction"] == "CONSUMED_FRONTEND" else key in fe_norms
+        )
+
+    git_info = CodebaseToolkit(project_id).git_analyzer(mode="recent_repo_changes", limit=8)
+
+    return {
+        "project_id": project_id,
+        "endpoints": endpoints,
+        "hotspots": hotspots,
+        "recent_commits": git_info.get("commits", []),
+    }
+
+
 @router.get("/projects/{project_id}/conversations")
 def list_project_conversations(project_id: str) -> Dict[str, Any]:
     with db_session() as conn:

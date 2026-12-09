@@ -10,6 +10,7 @@ import {
   CircleDot,
   Cpu,
   Database,
+  Download,
   FolderPlus,
   GitCommit,
   History,
@@ -17,6 +18,7 @@ import {
   Loader2,
   PlusCircle,
   RefreshCw,
+  Search,
   Send,
   Settings,
   Sparkles,
@@ -31,6 +33,7 @@ import {
   fetchLLMSettings,
   fetchProjectConversations,
   fetchProjectFile,
+  fetchProjectInsights,
   fetchProjects,
   fetchProjectTree,
   importSampleProject,
@@ -45,11 +48,13 @@ import {
   FileDetailResponse,
   LLMSettingsStatus,
   PlanStep,
+  ProjectInsightsResponse,
   ProjectRecord,
   ToolExecutionRecord,
   TreeNode,
 } from "@/types/agent";
 import { CodeExplorerPane } from "@/components/CodeExplorerPane";
+import { CommandPalette } from "@/components/CommandPalette";
 import { InspectorTab, VisualInspectorPane } from "@/components/VisualInspectorPane";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import { ImportProjectModal, LLMSettingsModal } from "@/components/ProjectModals";
@@ -97,9 +102,11 @@ export default function WorkspacePage() {
   const [showDashboardDrawer, setShowDashboardDrawer] = useState<boolean>(false);
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
   const [llmStatus, setLlmStatus] = useState<LLMSettingsStatus | null>(null);
 
   const [tree, setTree] = useState<TreeNode[]>([]);
+  const [insights, setInsights] = useState<ProjectInsightsResponse | null>(null);
   const [activeFile, setActiveFile] = useState<FileDetailResponse | null>(null);
   const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null);
 
@@ -188,12 +195,14 @@ export default function WorkspacePage() {
       setActiveFile(null);
       setShowHistoryDrawer(false);
       try {
-        const [treeData, convList] = await Promise.all([
+        const [treeData, convList, insightsData] = await Promise.all([
           fetchProjectTree(proj.id),
           fetchProjectConversations(proj.id).catch(() => []),
+          fetchProjectInsights(proj.id).catch(() => null),
         ]);
         setTree(treeData.tree);
         setConversations(convList);
+        setInsights(insightsData);
 
         if (autoRestoreSession && typeof window !== "undefined" && convList.length > 0) {
           const savedConvId = window.localStorage.getItem(`codetrace_active_conv_${proj.id}`);
@@ -234,6 +243,19 @@ export default function WorkspacePage() {
     init();
   }, [selectProject]);
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowCommandPalette((o) => !o);
+      } else if (e.key === "Escape") {
+        setShowCommandPalette(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   async function handleQuickLoadSample() {
     setBootstrapping(true);
     try {
@@ -268,8 +290,12 @@ export default function WorkspacePage() {
       const list = await fetchProjects();
       setProjects(list);
       setActiveProject(updatedProj);
-      const treeData = await fetchProjectTree(updatedProj.id);
+      const [treeData, insightsData] = await Promise.all([
+        fetchProjectTree(updatedProj.id),
+        fetchProjectInsights(updatedProj.id).catch(() => null),
+      ]);
       setTree(treeData.tree);
+      setInsights(insightsData);
     } finally {
       setReindexing(false);
     }
@@ -429,21 +455,57 @@ export default function WorkspacePage() {
     }
   }
 
+  function handleExportMarkdown(turn: ChatTurn) {
+    if (!turn.response) return;
+    const parts: string[] = [
+      `# CodeTrace AI — Architectural & Impact Report`,
+      `**Project:** ${activeProject?.name || "Unknown"}`,
+      `**Intent:** \`${turn.response.intent}\` | **Engine:** \`${turn.response.llm_mode}\``,
+      `**Question:** ${turn.query}`,
+      "",
+      "## Analysis",
+      turn.response.answer_markdown,
+    ];
+    if (turn.response.execution_flow?.mermaid_code) {
+      parts.push(
+        "",
+        "## Execution & Architecture Diagram",
+        "```mermaid",
+        turn.response.execution_flow.mermaid_code,
+        "```"
+      );
+    }
+    if (turn.response.change_impact?.items.length) {
+      parts.push("", "## Change Impact Matrix");
+      for (const it of turn.response.change_impact.items) {
+        const ln = it.start_line ? `:L${it.start_line}` : "";
+        parts.push(`- **[${it.category}]** \`${it.file_path}${ln}\` — ${it.reason}`);
+      }
+    }
+    const blob = new Blob([parts.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `codetrace-report-${Date.now()}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
-    <div className="flex flex-col h-screen bg-slate-950 text-slate-100">
+    <div className="flex flex-col h-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-950/25 via-slate-950 to-slate-950 text-slate-100">
       {/* TOP NAVIGATION & PROJECT STATUS BAR */}
-      <header className="h-13 px-4 py-2.5 border-b border-slate-800 bg-slate-950/95 flex items-center justify-between gap-4 shrink-0">
+      <header className="h-14 px-4 py-2.5 border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-600/20">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/25 ring-1 ring-white/10">
               <Cpu className="w-4 h-4 text-white" />
             </div>
             <div>
-              <h1 className="text-sm font-bold tracking-tight text-white leading-none">
-                Codebase Understanding Agent
+              <h1 className="text-sm font-bold tracking-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent leading-none">
+                CodeTrace AI
               </h1>
               <p className="text-[10px] text-slate-400 mt-0.5">
-                AST Graph · Cross-Layer Flow Tracer · Change Impact Engine
+                AST Graph · Flow Tracer · Impact Engine
               </p>
             </div>
           </div>
@@ -502,6 +564,18 @@ export default function WorkspacePage() {
         <div className="flex items-center gap-2 shrink-0">
           {activeProject && (
             <>
+              <button
+                type="button"
+                onClick={() => setShowCommandPalette(true)}
+                className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-800 bg-slate-900/70 hover:bg-slate-900 hover:border-slate-700 text-xs text-slate-400 transition-colors"
+                title="Quick Command Palette (Ctrl+K)"
+              >
+                <Search className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Quick Jump</span>
+                <kbd className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 font-mono">
+                  Ctrl+K
+                </kbd>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -940,6 +1014,14 @@ export default function WorkspacePage() {
                                   files)
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => handleExportMarkdown(turn)}
+                                className="ml-auto inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-800 text-slate-300 border border-slate-700/80"
+                              >
+                                <Download className="w-3 h-3" />
+                                Export Report (.md)
+                              </button>
                             </div>
                           </div>
                         )}
@@ -991,12 +1073,22 @@ export default function WorkspacePage() {
               executionFlow={activeFlow}
               changeImpact={activeImpact}
               activeFile={activeFile}
+              insights={insights}
               highlightRange={highlightRange}
               onJumpToCode={handleOpenFile}
+              onTriggerPrompt={(p) => handleRunQuery(p)}
             />
           </div>
         </main>
       )}
+
+      <CommandPalette
+        open={showCommandPalette}
+        projectId={activeProject?.id || null}
+        onClose={() => setShowCommandPalette(false)}
+        onSelectFile={handleOpenFile}
+        onTriggerPrompt={(p) => handleRunQuery(p)}
+      />
 
       <ImportProjectModal
         open={showImportModal}

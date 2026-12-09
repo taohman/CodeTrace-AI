@@ -7,6 +7,7 @@ import {
   LLMSettingsStatus,
   PlanStep,
   PreviewDiffResponse,
+  ProjectInsightsResponse,
   ProjectRecord,
   ToolExecutionRecord,
   TreeNode,
@@ -90,6 +91,12 @@ export async function fetchProjectTree(
   projectId: string
 ): Promise<{ tree: TreeNode[]; files: Array<{ relative_path: string; layer: string; language: string }> }> {
   return handleJson(await fetch(`${API_BASE}/projects/${projectId}/tree`));
+}
+
+export async function fetchProjectInsights(
+  projectId: string
+): Promise<ProjectInsightsResponse> {
+  return handleJson(await fetch(`${API_BASE}/projects/${projectId}/insights`));
 }
 
 export async function fetchProjectFile(projectId: string, path: string): Promise<FileDetailResponse> {

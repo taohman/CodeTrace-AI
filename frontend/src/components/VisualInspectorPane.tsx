@@ -8,10 +8,14 @@ import {
   Copy,
   FileCode,
   FileDiff,
+  Flame,
   GitBranch,
+  GitCommit,
+  Globe,
   Layers,
   Loader2,
   ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import {
   ChangeImpactItem,
@@ -20,11 +24,12 @@ import {
   FileDetailResponse,
   FlowNode,
   PreviewDiffResponse,
+  ProjectInsightsResponse,
 } from "@/types/agent";
 import { previewFileDiff } from "@/lib/api";
 import { MermaidDiagram } from "@/components/MermaidDiagram";
 
-export type InspectorTab = "flow" | "impact" | "code";
+export type InspectorTab = "flow" | "impact" | "code" | "insights";
 
 interface VisualInspectorPaneProps {
   projectId: string | null;
@@ -33,8 +38,10 @@ interface VisualInspectorPaneProps {
   executionFlow: ExecutionFlowGraph | null;
   changeImpact: ChangeImpactReport | null;
   activeFile: FileDetailResponse | null;
+  insights: ProjectInsightsResponse | null;
   highlightRange: { start: number; end: number } | null;
   onJumpToCode: (filePath: string, startLine?: number, endLine?: number) => void;
+  onTriggerPrompt: (prompt: string) => void;
 }
 
 const IMPACT_STYLES: Record<string, string> = {
@@ -52,6 +59,15 @@ const LAYER_PILL: Record<string, string> = {
   external: "border-amber-500/40 bg-amber-500/10 text-amber-300",
 };
 
+const METHOD_BADGE: Record<string, string> = {
+  GET: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
+  POST: "bg-sky-500/15 text-sky-300 border-sky-500/35",
+  PUT: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+  PATCH: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+  DELETE: "bg-rose-500/15 text-rose-300 border-rose-500/35",
+  ANY: "bg-purple-500/15 text-purple-300 border-purple-500/35",
+};
+
 export function VisualInspectorPane({
   projectId,
   activeTab,
@@ -59,8 +75,10 @@ export function VisualInspectorPane({
   executionFlow,
   changeImpact,
   activeFile,
+  insights,
   highlightRange,
   onJumpToCode,
+  onTriggerPrompt,
 }: VisualInspectorPaneProps) {
   const highlightedLineRef = useRef<HTMLDivElement | null>(null);
   const [diffMap, setDiffMap] = useState<Record<string, PreviewDiffResponse>>({});
@@ -162,6 +180,24 @@ export function VisualInspectorPane({
         >
           <FileCode className="w-3.5 h-3.5" />
           Source Viewer
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onTabChange("insights")}
+          className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-t-lg border-b-2 transition-colors ${
+            activeTab === "insights"
+              ? "border-amber-500 text-white bg-slate-900"
+              : "border-transparent text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Globe className="w-3.5 h-3.5" />
+          API & Hotspots
+          {(insights?.endpoints.length || 0) > 0 && (
+            <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300">
+              {insights?.endpoints.length}
+            </span>
+          )}
         </button>
       </div>
 
@@ -426,13 +462,39 @@ export function VisualInspectorPane({
             ) : (
               <div className="space-y-3">
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-xs font-mono font-semibold text-indigo-300 break-all">
                       {activeFile.relative_path}
                     </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 uppercase shrink-0">
-                      {activeFile.layer} · {activeFile.language}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTriggerPrompt(
+                            `Giải thích chi tiết chức năng và luồng xử lý của file ${activeFile.relative_path}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        Explain
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTriggerPrompt(
+                            `Nếu thay đổi file ${activeFile.relative_path} thì những module nào có thể bị ảnh hưởng?`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30"
+                      >
+                        <ShieldAlert className="w-3 h-3" />
+                        Impact
+                      </button>
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">
+                        {activeFile.layer} · {activeFile.language}
+                      </span>
+                    </div>
                   </div>
 
                   {activeFile.symbols.length > 0 && (
@@ -484,6 +546,158 @@ export function VisualInspectorPane({
               </div>
             )}
           </>
+        )}
+
+        {/* TAB 4: API CATALOG, HOTSPOTS & RECENT GIT COMMITS */}
+        {activeTab === "insights" && (
+          <div className="space-y-5">
+            {/* 1. API Endpoint Catalog */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-amber-400" />
+                  API Endpoints Catalog ({insights?.endpoints.length || 0})
+                </h4>
+              </div>
+              {!insights || insights.endpoints.length === 0 ? (
+                <p className="text-xs text-slate-500 p-3 rounded-xl border border-slate-800 bg-slate-950/60">
+                  No HTTP API endpoints detected in this codebase.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {insights.endpoints.map((ep) => (
+                    <div
+                      key={ep.id}
+                      className="p-2.5 rounded-xl border border-slate-800/90 bg-slate-950/80 hover:border-slate-700 transition-colors flex items-center justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onJumpToCode(ep.relative_path, ep.line_number, ep.line_number)}
+                        className="text-left min-w-0 flex-1"
+                      >
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                              METHOD_BADGE[ep.http_method] || METHOD_BADGE.ANY
+                            }`}
+                          >
+                            {ep.http_method}
+                          </span>
+                          <span className="text-xs font-mono font-semibold text-slate-100 truncate">
+                            {ep.raw_path}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">
+                            {ep.direction === "EXPOSED_BACKEND" ? "Backend Route" : "Frontend Call"}
+                          </span>
+                          {ep.is_bridged && (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              FE↔BE Bridged
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-indigo-400/90 truncate mt-1">
+                          {ep.relative_path}:L{ep.line_number}
+                          {ep.symbol_name ? ` (${ep.symbol_name})` : ""}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTriggerPrompt(
+                            `Truy vết luồng xử lý của API ${ep.http_method} ${ep.raw_path} từ Frontend đến Backend và Database?`
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[11px] font-medium shrink-0"
+                      >
+                        Trace
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 2. High Blast-Radius Hotspots */}
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                <Flame className="w-3.5 h-3.5 text-rose-400" />
+                High Blast-Radius Symbols ({insights?.hotspots.length || 0})
+              </h4>
+              {!insights || insights.hotspots.length === 0 ? (
+                <p className="text-xs text-slate-500 p-3 rounded-xl border border-slate-800 bg-slate-950/60">
+                  No high-coupling hotspots detected yet.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-1.5">
+                  {insights.hotspots.map((hs, idx) => (
+                    <div
+                      key={`${hs.qualified_name}_${idx}`}
+                      className="p-2.5 rounded-xl border border-slate-800/90 bg-slate-950/80 hover:border-slate-700 transition-colors flex items-center justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onJumpToCode(hs.relative_path, hs.start_line, hs.end_line)}
+                        className="text-left min-w-0 flex-1"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono font-semibold text-slate-100 truncate">
+                            {hs.qualified_name}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 shrink-0">
+                            {hs.incoming_refs} callers
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                          {hs.relative_path}:L{hs.start_line}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTriggerPrompt(
+                            `Nếu thay đổi ${hs.qualified_name} trong ${hs.relative_path} thì những module nào có thể bị ảnh hưởng?`
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-[11px] font-medium shrink-0"
+                      >
+                        Impact
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 3. Recent Git Activity */}
+            {insights && insights.recent_commits.length > 0 && (
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                  <GitCommit className="w-3.5 h-3.5 text-emerald-400" />
+                  Recent Git Activity
+                </h4>
+                <div className="space-y-1.5">
+                  {insights.recent_commits.map((cm) => (
+                    <div
+                      key={cm.commit_hash}
+                      className="p-2.5 rounded-xl border border-slate-800/80 bg-slate-950/60 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-200 truncate">{cm.message}</span>
+                        <span className="font-mono text-[10px] text-indigo-300 shrink-0">
+                          {cm.commit_hash}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {cm.author} · {new Date(cm.date).toLocaleDateString()} ·{" "}
+                        {cm.changed_files.length} files
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </section>

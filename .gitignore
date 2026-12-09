@@ -16,6 +16,8 @@ backend/data/
 node_modules/
 frontend/.next/
 frontend/out/
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
 .next/
 npm-debug.log*
 

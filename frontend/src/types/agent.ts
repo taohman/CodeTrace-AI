@@ -198,3 +198,41 @@ export interface ConversationMessageRecord {
   agent_trace_json?: AgentAnalysisResponse | Record<string, never>;
   created_at: string;
 }
+
+export interface ApiEndpointInsight {
+  id: string;
+  direction: "EXPOSED_BACKEND" | "CONSUMED_FRONTEND";
+  http_method: string;
+  raw_path: string;
+  normalized_path: string;
+  line_number: number;
+  relative_path: string;
+  layer: string;
+  symbol_name?: string | null;
+  is_bridged: boolean;
+}
+
+export interface HotspotSymbolInsight {
+  qualified_name: string;
+  kind: string;
+  start_line: number;
+  end_line: number;
+  relative_path: string;
+  layer: string;
+  incoming_refs: number;
+}
+
+export interface GitCommitInsight {
+  commit_hash: string;
+  author: string;
+  date: string;
+  message: string;
+  changed_files: string[];
+}
+
+export interface ProjectInsightsResponse {
+  project_id: string;
+  endpoints: ApiEndpointInsight[];
+  hotspots: HotspotSymbolInsight[];
+  recent_commits: GitCommitInsight[];
+}
