@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -16,12 +16,13 @@ import {
   History,
   LayoutGrid,
   Loader2,
+  Moon,
   PlusCircle,
   RefreshCw,
   Search,
   Send,
-  Settings,
   Sparkles,
+  Sun,
   Trash2,
   Wrench,
   XCircle,
@@ -30,7 +31,6 @@ import {
   deleteConversation,
   deleteProject,
   fetchConversationDetail,
-  fetchLLMSettings,
   fetchProjectConversations,
   fetchProjectFile,
   fetchProjectInsights,
@@ -46,7 +46,6 @@ import {
   ConversationSummary,
   ExecutionFlowGraph,
   FileDetailResponse,
-  LLMSettingsStatus,
   PlanStep,
   ProjectInsightsResponse,
   ProjectRecord,
@@ -57,7 +56,7 @@ import { CodeExplorerPane } from "@/components/CodeExplorerPane";
 import { CommandPalette } from "@/components/CommandPalette";
 import { InspectorTab, VisualInspectorPane } from "@/components/VisualInspectorPane";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
-import { ImportProjectModal, LLMSettingsModal } from "@/components/ProjectModals";
+import { ImportProjectModal } from "@/components/ProjectModals";
 
 interface ChatTurn {
   id: string;
@@ -104,9 +103,7 @@ export default function WorkspacePage() {
   const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
   const [showDashboardDrawer, setShowDashboardDrawer] = useState<boolean>(false);
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
-  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
-  const [llmStatus, setLlmStatus] = useState<LLMSettingsStatus | null>(null);
 
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [insights, setInsights] = useState<ProjectInsightsResponse | null>(null);
@@ -119,13 +116,49 @@ export default function WorkspacePage() {
 
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [showHistoryDrawer, setShowHistoryDrawer] = useState<boolean>(false);
+  const [leftSidebarMode, setLeftSidebarMode] = useState<"explorer" | "history">("explorer");
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [expandedToolsMap, setExpandedToolsMap] = useState<Record<string, boolean>>({});
   const [queryInput, setQueryInput] = useState<string>("");
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [reindexing, setReindexing] = useState<boolean>(false);
   const [bootstrapping, setBootstrapping] = useState<boolean>(true);
+  const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
+  const latestTurnRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledTurnIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const lastTurn = turns[turns.length - 1];
+    if (!lastTurn) {
+      lastScrolledTurnIdRef.current = null;
+      return;
+    }
+    if (lastScrolledTurnIdRef.current !== lastTurn.id) {
+      lastScrolledTurnIdRef.current = lastTurn.id;
+      requestAnimationFrame(() => {
+        latestTurnRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  }, [turns]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem("codetrace_theme");
+    const initial: "dark" | "light" = saved === "light" ? "light" : "dark";
+    setThemeMode(initial);
+    document.documentElement.classList.remove("dark", "light");
+    document.documentElement.classList.add(initial);
+  }, []);
+
+  function handleToggleTheme() {
+    const next: "dark" | "light" = themeMode === "dark" ? "light" : "dark";
+    setThemeMode(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("codetrace_theme", next);
+    }
+    document.documentElement.classList.remove("dark", "light");
+    document.documentElement.classList.add(next);
+  }
 
   const restoreConversationMessages = useCallback(
     async (convId: string) => {
@@ -177,7 +210,6 @@ export default function WorkspacePage() {
         setActiveFlow(latestFlow);
         setActiveImpact(latestImpact);
         setInspectorTab(latestImpact ? "impact" : "flow");
-        setShowHistoryDrawer(false);
       } catch {
         // Ignore missing conversation
       }
@@ -196,7 +228,6 @@ export default function WorkspacePage() {
       setActiveFlow(null);
       setActiveImpact(null);
       setActiveFile(null);
-      setShowHistoryDrawer(false);
       try {
         const [treeData, convList, insightsData] = await Promise.all([
           fetchProjectTree(proj.id),
@@ -225,12 +256,8 @@ export default function WorkspacePage() {
   useEffect(() => {
     async function init() {
       try {
-        const [projList, llmCfg] = await Promise.all([
-          fetchProjects(),
-          fetchLLMSettings().catch(() => null),
-        ]);
+        const projList = await fetchProjects();
         setProjects(projList);
-        setLlmStatus(llmCfg);
         if (projList.length > 0) {
           const savedProjId =
             typeof window !== "undefined"
@@ -495,19 +522,19 @@ export default function WorkspacePage() {
   }
 
   return (
-    <div className="flex flex-col h-screen bg-[#07090F] text-slate-100 relative overflow-hidden">
+    <div className="flex flex-col h-screen bg-[var(--ct-bg-app)] text-slate-100 relative overflow-hidden transition-colors">
       {/* Subtle Ambient Aura */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_60%_50%_at_50%_-10%,rgba(99,102,241,0.18),transparent)]" />
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_60%_50%_at_50%_-10%,rgba(99,102,241,0.12),transparent)]" />
 
       {/* TOP NAVIGATION & PROJECT STATUS BAR */}
-      <header className="relative z-10 h-14 px-4 py-2 border-b border-white/[0.08] bg-[#090C14]/85 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
+      <header className="relative z-30 h-14 px-4 py-2 border-b border-[var(--ct-border)] bg-[var(--ct-bg-panel)] backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-indigo-500/25 ring-1 ring-white/20">
               <Cpu className="w-4 h-4 text-white" />
             </div>
             <div>
-              <h1 className="text-sm font-bold tracking-tight bg-gradient-to-r from-white via-slate-100 to-indigo-200 bg-clip-text text-transparent leading-none">
+              <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-white leading-none">
                 CodeTrace AI
               </h1>
               <p className="text-[10px] text-slate-400 mt-0.5">
@@ -516,19 +543,112 @@ export default function WorkspacePage() {
             </div>
           </div>
 
-          <div className="h-5 w-px bg-white/[0.08] mx-1" />
+          <div className="h-5 w-px bg-[var(--ct-border)] mx-1" />
 
-          <button
-            type="button"
-            onClick={() => setShowDashboardDrawer((s) => !s)}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs transition-all"
-          >
-            <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="font-medium truncate max-w-[210px]">
-              {activeProject ? activeProject.name : "Chọn Project"}
-            </span>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowDashboardDrawer((s) => !s)}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--ct-bg-elevated)] hover:bg-slate-800 border border-[var(--ct-border)] text-xs text-slate-200 transition-all"
+            >
+              <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="font-medium truncate max-w-[210px]">
+                {activeProject ? activeProject.name : "Chọn Project"}
+              </span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                  showDashboardDrawer ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            {showDashboardDrawer && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowDashboardDrawer(false)}
+                />
+                <div className="absolute left-0 top-full mt-2 w-80 rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl z-50 overflow-hidden">
+                  <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between bg-slate-900/70">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Dự án ({projects.length})
+                    </span>
+                    <span className="text-[10px] text-slate-500">Chọn để chuyển</span>
+                  </div>
+
+                  {projects.length === 0 ? (
+                    <div className="p-4 text-xs text-slate-400 text-center">
+                      Chưa có dự án nào được index.
+                    </div>
+                  ) : (
+                    <div className="max-h-72 overflow-y-auto p-1.5 space-y-1">
+                      {projects.map((p) => {
+                        const layers = p.stats_json?.layers || {};
+                        const isCurrent = activeProject?.id === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className={`group flex items-center gap-2 p-2 rounded-xl border transition-all ${
+                              isCurrent
+                                ? "border-indigo-500/60 bg-indigo-500/15"
+                                : "border-transparent hover:bg-slate-900"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                selectProject(p);
+                                setShowDashboardDrawer(false);
+                              }}
+                              className="flex-1 min-w-0 text-left"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-100 truncate">
+                                  {p.name}
+                                </span>
+                                {isCurrent && (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-1 text-[10px] text-slate-400">
+                                <span>{p.stats_json?.total_files || 0} files</span>
+                                <span>·</span>
+                                <span className="text-sky-300">FE {layers.frontend || 0}</span>
+                                <span className="text-indigo-300">BE {layers.backend || 0}</span>
+                                <span className="text-emerald-300">DB {layers.database || 0}</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteProject(p.id)}
+                              className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition-all shrink-0"
+                              title="Xóa dự án"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="p-2 border-t border-slate-800 bg-slate-900/60">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDashboardDrawer(false);
+                        setShowImportModal(true);
+                      }}
+                      className="w-full py-1.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      Import Project mới
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
 
           {activeProject && (
             <div className="hidden lg:flex items-center gap-2.5 text-[11px]">
@@ -560,7 +680,7 @@ export default function WorkspacePage() {
                 type="button"
                 onClick={handleReindex}
                 disabled={reindexing}
-                className="p-1.5 rounded-lg hover:bg-white/[0.06] text-slate-400 hover:text-white transition-colors"
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
                 title="Cập nhật Index (Incremental Re-index)"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${reindexing ? "animate-spin text-indigo-400" : ""}`} />
@@ -587,11 +707,11 @@ export default function WorkspacePage() {
               <button
                 type="button"
                 onClick={() => {
-                  setShowHistoryDrawer((s) => !s);
+                  setLeftSidebarMode((m) => (m === "history" ? "explorer" : "history"));
                   setShowDashboardDrawer(false);
                 }}
                 className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 transition-colors ${
-                  showHistoryDrawer
+                  leftSidebarMode === "history"
                     ? "border-indigo-500 bg-indigo-500/15 text-indigo-200"
                     : "border-slate-800 hover:bg-slate-900 text-slate-300"
                 }`}
@@ -625,151 +745,24 @@ export default function WorkspacePage() {
           </button>
           <button
             type="button"
-            onClick={() => setShowSettingsModal(true)}
-            className="p-1.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-slate-300"
-            title="LLM Provider Settings"
+            onClick={handleToggleTheme}
+            className="px-2.5 py-1.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-xs text-slate-300 flex items-center gap-1.5 transition-colors"
+            title={themeMode === "dark" ? "Chuyển sang giao diện Trắng" : "Chuyển sang giao diện Đen mờ"}
           >
-            <Settings className="w-4 h-4" />
+            {themeMode === "dark" ? (
+              <>
+                <Moon className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden sm:inline">Đen mờ</span>
+              </>
+            ) : (
+              <>
+                <Sun className="w-3.5 h-3.5 text-amber-500" />
+                <span className="hidden sm:inline">Trắng</span>
+              </>
+            )}
           </button>
         </div>
       </header>
-
-      {/* COLLAPSIBLE SAVED CONVERSATION HISTORY DRAWER */}
-      {showHistoryDrawer && activeProject && (
-        <div className="border-b border-slate-800 bg-slate-900/95 px-5 py-3.5 shadow-xl z-20">
-          <div className="flex items-center justify-between mb-2.5">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Saved Investigations for {activeProject.name} ({conversations.length})
-            </h2>
-            <button
-              type="button"
-              onClick={() => setShowHistoryDrawer(false)}
-              className="text-xs text-slate-400 hover:text-white"
-            >
-              Close
-            </button>
-          </div>
-          {conversations.length === 0 ? (
-            <p className="text-xs text-slate-500">
-              No saved analysis sessions for this project yet.
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-52 overflow-y-auto">
-              {conversations.map((c) => {
-                const isSelected = conversationId === c.id;
-                return (
-                  <div
-                    key={c.id}
-                    className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-all ${
-                      isSelected
-                        ? "border-indigo-500 bg-indigo-500/15"
-                        : "border-slate-800 bg-slate-950/80 hover:border-slate-700"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleLoadConversation(c.id)}
-                      className="text-left flex-1 min-w-0"
-                    >
-                      <div className="text-xs font-medium text-slate-100 truncate">
-                        {c.title}
-                      </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">
-                        {new Date(c.updated_at).toLocaleString()}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteConversation(c.id)}
-                      className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
-                      title="Delete Conversation"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* COLLAPSIBLE PROJECT DASHBOARD DRAWER (VIEW 1) */}
-      {showDashboardDrawer && (
-        <div className="border-b border-slate-800 bg-slate-900/95 px-5 py-4 shadow-xl z-20">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Indexed Projects ({projects.length})
-            </h2>
-            <button
-              type="button"
-              onClick={() => setShowDashboardDrawer(false)}
-              className="text-xs text-slate-400 hover:text-white"
-            >
-              Close
-            </button>
-          </div>
-          {projects.length === 0 ? (
-            <p className="text-xs text-slate-400">No projects indexed yet.</p>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-60 overflow-y-auto">
-              {projects.map((p) => {
-                const layers = p.stats_json?.layers || {};
-                const langs = Object.keys(p.stats_json?.languages || {}).join(", ");
-                const isCurrent = activeProject?.id === p.id;
-                return (
-                  <div
-                    key={p.id}
-                    className={`p-3.5 rounded-xl border transition-all ${
-                      isCurrent
-                        ? "border-indigo-500 bg-indigo-500/10"
-                        : "border-slate-800 bg-slate-950/80 hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          selectProject(p);
-                          setShowDashboardDrawer(false);
-                        }}
-                        className="text-left flex-1 min-w-0"
-                      >
-                        <div className="text-xs font-semibold text-white truncate">{p.name}</div>
-                        <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                          {langs || "Multi-lang"} · {p.stats_json?.total_files || 0} files
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteProject(p.id)}
-                        className="p-1 text-slate-500 hover:text-rose-400"
-                        title="Remove Project"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-1.5 mt-2.5 text-[10px]">
-                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
-                        FE: {layers.frontend || 0}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300">
-                        BE: {layers.backend || 0}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
-                        DB: {layers.database || 0}
-                      </span>
-                      <span className="ml-auto text-emerald-400 uppercase font-semibold">
-                        {p.effective_status}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
 
       {/* MAIN WORKSPACE: EMPTY ONBOARDING OR 3-COLUMN IDE */}
       {!activeProject ? (
@@ -810,18 +803,31 @@ export default function WorkspacePage() {
         </main>
       ) : (
         <main className="flex-1 grid grid-cols-12 min-h-0 overflow-hidden">
-          {/* LEFT COLUMN (2.5/12 -> col-span-3 xl:col-span-2): CODE EXPLORER */}
+          {/* LEFT COLUMN (2.5/12 -> col-span-3 xl:col-span-2): CODE EXPLORER & HISTORY LIST */}
           <div className="col-span-3 xl:col-span-2 min-h-0 overflow-hidden">
             <CodeExplorerPane
               projectId={activeProject.id}
               tree={tree}
               selectedFilePath={activeFile?.relative_path || null}
               onSelectFile={handleOpenFile}
+              leftMode={leftSidebarMode}
+              onLeftModeChange={setLeftSidebarMode}
+              conversations={conversations}
+              activeConversationId={conversationId}
+              onSelectConversation={handleLoadConversation}
+              onDeleteConversation={handleDeleteConversation}
+              onNewConversation={() => {
+                setConversationId(null);
+                setTurns([]);
+                if (typeof window !== "undefined" && activeProject) {
+                  window.localStorage.setItem(`codetrace_active_conv_${activeProject.id}`, "__new__");
+                }
+              }}
             />
           </div>
 
           {/* CENTER COLUMN (col-span-5): AI AGENT INVESTIGATION & CHAT */}
-          <div className="col-span-5 flex flex-col min-h-0 overflow-hidden bg-[#07090F]">
+          <div className="col-span-5 flex flex-col min-h-0 overflow-hidden bg-[var(--ct-bg-app)] transition-colors">
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {turns.length === 0 ? (
                 <div className="space-y-5 py-2">
@@ -873,7 +879,7 @@ export default function WorkspacePage() {
                           className={`text-left p-3.5 rounded-2xl border bg-gradient-to-br ${preset.accent} hover:scale-[1.01] transition-all duration-150 group`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-black/30">
+                            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-white/80 dark:bg-black/35 border border-black/10 dark:border-white/10">
                               {preset.badge}
                             </span>
                             <Sparkles className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100 transition-opacity" />
@@ -890,10 +896,15 @@ export default function WorkspacePage() {
                   </div>
                 </div>
               ) : (
-                turns.map((turn) => {
+                turns.map((turn, idx) => {
                   const showTools = expandedToolsMap[turn.id] ?? false;
+                  const isLatest = idx === turns.length - 1;
                   return (
-                    <div key={turn.id} className="space-y-3">
+                    <div
+                      key={turn.id}
+                      ref={isLatest ? latestTurnRef : undefined}
+                      className="space-y-3 scroll-mt-4"
+                    >
                       {/* Developer Prompt Bubble */}
                       <div className="flex justify-end">
                         <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2.5 text-xs text-white shadow-lg shadow-indigo-950/50 ring-1 ring-white/15 leading-relaxed">
@@ -921,12 +932,22 @@ export default function WorkspacePage() {
                               </span>
                             )}
                           </div>
-                          {turn.isStreaming && (
+                          {turn.isStreaming ? (
                             <span className="flex items-center gap-1.5 text-[11px] text-indigo-300">
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               {turn.liveStatus || "Investigating..."}
                             </span>
-                          )}
+                          ) : turn.response ? (
+                            <button
+                              type="button"
+                              onClick={() => handleExportMarkdown(turn)}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-800 hover:bg-slate-800/70 text-[11px] text-slate-300 transition-colors"
+                              title="Xuất báo cáo phân tích (.md)"
+                            >
+                              <Download className="w-3 h-3 text-indigo-400" />
+                              Export .md
+                            </button>
+                          ) : null}
                         </div>
 
                         {/* Live Agent Plan Checklist */}
@@ -1077,9 +1098,9 @@ export default function WorkspacePage() {
                 e.preventDefault();
                 handleRunQuery();
               }}
-              className="p-3.5 border-t border-white/[0.07] bg-[#090C14]/90 backdrop-blur-md"
+              className="p-3.5 border-t border-[var(--ct-border)] bg-[var(--ct-bg-panel)] backdrop-blur-md transition-colors"
             >
-              <div className="flex items-center gap-2 rounded-2xl border border-white/[0.1] bg-[#05070B] px-3.5 py-2 shadow-inner focus-within:border-indigo-500/70 focus-within:ring-2 focus-within:ring-indigo-500/15 transition-all">
+              <div className="flex items-center gap-2 rounded-2xl border border-[var(--ct-border-strong)] bg-[var(--ct-bg-code)] px-3.5 py-2 shadow-inner focus-within:border-indigo-500/70 focus-within:ring-2 focus-within:ring-indigo-500/15 transition-all">
                 <Sparkles className="w-4 h-4 text-indigo-400/80 shrink-0" />
                 <input
                   type="text"
@@ -1087,7 +1108,7 @@ export default function WorkspacePage() {
                   onChange={(e) => setQueryInput(e.target.value)}
                   disabled={isBusy}
                   placeholder="Hỏi bất kỳ điều gì về kiến trúc, luồng xử lý, hoặc vị trí cần sửa code..."
-                  className="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none"
+                  className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -1139,13 +1160,6 @@ export default function WorkspacePage() {
           setProjects(list);
           await selectProject(proj);
         }}
-      />
-
-      <LLMSettingsModal
-        open={showSettingsModal}
-        initialStatus={llmStatus}
-        onClose={() => setShowSettingsModal(false)}
-        onSaved={(st) => setLlmStatus(st)}
       />
     </div>
   );

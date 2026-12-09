@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, Code2, Copy, MousePointerClick, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import { Check, Code2, Copy, Download, MousePointerClick, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { FlowNode } from "@/types/agent";
 
 interface MermaidDiagramProps {
@@ -27,6 +27,20 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
   const [zoom, setZoom] = useState<number>(1);
   const [showRaw, setShowRaw] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
+  const [isDark, setIsDark] = useState<boolean>(true);
+
+  useEffect(() => {
+    const checkTheme = () => {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    };
+    checkTheme();
+    const observer = new MutationObserver(checkTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,7 +55,31 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
         const mermaid = (await import("mermaid")).default;
         mermaid.initialize({
           startOnLoad: false,
-          theme: "dark",
+          theme: isDark ? "dark" : "base",
+          themeVariables: isDark
+            ? undefined
+            : {
+                background: "#ffffff",
+                primaryColor: "#eef2ff",
+                primaryTextColor: "#0f172a",
+                primaryBorderColor: "#6366f1",
+                secondaryColor: "#f0fdf4",
+                secondaryTextColor: "#0f172a",
+                secondaryBorderColor: "#10b981",
+                tertiaryColor: "#f8fafc",
+                tertiaryTextColor: "#0f172a",
+                tertiaryBorderColor: "#cbd5e1",
+                lineColor: "#475569",
+                textColor: "#0f172a",
+                actorBkg: "#eef2ff",
+                actorBorder: "#6366f1",
+                actorTextColor: "#1e1b4b",
+                signalColor: "#334155",
+                signalTextColor: "#0f172a",
+                noteBkgColor: "#fef3c7",
+                noteTextColor: "#78350f",
+                noteBorderColor: "#f59e0b",
+              },
           securityLevel: "loose",
           fontFamily: "ui-sans-serif, system-ui, sans-serif",
           sequence: {
@@ -71,7 +109,7 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
     return () => {
       cancelled = true;
     };
-  }, [code, reactId]);
+  }, [code, reactId, isDark]);
 
   // Attach interactive click-to-code handlers directly on Mermaid SVG nodes & sequence actors
   useEffect(() => {
@@ -175,6 +213,17 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
     setTimeout(() => setCopied(false), 1800);
   }
 
+  function handleDownloadSvg() {
+    if (!svgHtml) return;
+    const blob = new Blob([svgHtml], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(title || "architecture-diagram").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-950/90 overflow-hidden">
       <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/70 gap-2">
@@ -235,6 +284,16 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
           </button>
+          {svgHtml && !showRaw && (
+            <button
+              type="button"
+              onClick={handleDownloadSvg}
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+              title="Download SVG Diagram"
+            >
+              <Download className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -248,7 +307,7 @@ export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagr
           <pre className="text-xs font-mono text-slate-300 leading-relaxed">{code}</pre>
         </div>
       ) : (
-        <div className="p-4 overflow-auto max-h-[430px] bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px]">
+        <div className="p-4 overflow-auto max-h-[430px] bg-[radial-gradient(#e2e5ea_1px,transparent_1px)] dark:bg-[radial-gradient(#272930_1px,transparent_1px)] [background-size:16px_16px]">
           <div
             ref={svgContainerRef}
             style={{ transform: `scale(${zoom})`, transformOrigin: "top left" }}

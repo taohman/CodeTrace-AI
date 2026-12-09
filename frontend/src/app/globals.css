@@ -2,27 +2,190 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+/* Crisp Light Theme (Trắng) */
+:root,
+html.light {
+  color-scheme: light;
+  --ct-bg-app: #f5f6f8;
+  --ct-bg-panel: #ffffff;
+  --ct-bg-elevated: #f0f2f5;
+  --ct-bg-card: #ffffff;
+  --ct-bg-code: #f8f9fb;
+  --ct-border: #e2e5ea;
+  --ct-border-strong: #cfd4dc;
+  --ct-text-primary: #111317;
+  --ct-text-secondary: #374151;
+  --ct-text-muted: #6b7280;
+  --ct-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+}
+
+/* Matte Dark Theme (Đen mờ) */
+html.dark {
   color-scheme: dark;
+  --ct-bg-app: #121316;
+  --ct-bg-panel: #18191d;
+  --ct-bg-elevated: #202227;
+  --ct-bg-card: #1b1d21;
+  --ct-bg-code: #141518;
+  --ct-border: rgba(255, 255, 255, 0.09);
+  --ct-border-strong: rgba(255, 255, 255, 0.16);
+  --ct-text-primary: #f1f3f5;
+  --ct-text-secondary: #c2c6d0;
+  --ct-text-muted: #8b919e;
+  --ct-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 
 body {
-  background-color: #07090f;
-  color: #e2e8f0;
+  background-color: var(--ct-bg-app);
+  color: var(--ct-text-primary);
   font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .glass-panel {
-  background: rgba(13, 17, 26, 0.78);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: var(--ct-bg-panel);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 .glass-card {
-  background: linear-gradient(180deg, rgba(22, 27, 40, 0.75) 0%, rgba(13, 17, 26, 0.85) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+  background: var(--ct-bg-card);
+  border: 1px solid var(--ct-border);
+  box-shadow: var(--ct-shadow);
+}
+
+/* ============================================================================
+   THEME SYNCHRONIZATION — LIGHT MODE (Trắng - Chữ đen/đậm tương phản cao)
+   ============================================================================ */
+html.light,
+html.light body {
+  color: #090a0d !important;
+}
+
+html.light [class*="bg-slate-950"] {
+  background-color: #ffffff !important;
+}
+
+html.light [class*="bg-slate-900"] {
+  background-color: #f4f5f7 !important;
+}
+
+html.light [class*="bg-slate-800"] {
+  background-color: #e9ecf1 !important;
+}
+
+html.light [class*="border-slate-800"],
+html.light [class*="border-slate-700"] {
+  border-color: #d8dce3 !important;
+}
+
+html.light .text-white,
+html.light [class*="text-slate-100"],
+html.light [class*="text-slate-200"],
+html.light [class*="text-slate-300"] {
+  color: #0f1115 !important;
+}
+
+html.light [class*="text-slate-400"] {
+  color: #2d3139 !important;
+}
+
+html.light [class*="text-slate-500"],
+html.light [class*="text-slate-600"] {
+  color: #4b5563 !important;
+}
+
+html.light [class*="hover:bg-slate-800"]:hover,
+html.light [class*="hover:bg-slate-900"]:hover {
+  background-color: #e2e6ed !important;
+}
+
+html.light [class*="hover:text-white"]:hover,
+html.light [class*="hover:text-slate-200"]:hover {
+  color: #000000 !important;
+}
+
+/* Light mode accent colors: deep & high-contrast on white */
+html.light [class*="text-indigo-100"],
+html.light [class*="text-indigo-200"],
+html.light [class*="text-indigo-300"],
+html.light [class*="text-indigo-400"] {
+  color: #3730a3 !important;
+}
+
+html.light [class*="text-sky-200"],
+html.light [class*="text-sky-300"],
+html.light [class*="text-sky-400"] {
+  color: #0369a1 !important;
+}
+
+html.light [class*="text-emerald-200"],
+html.light [class*="text-emerald-300"],
+html.light [class*="text-emerald-400"] {
+  color: #065f46 !important;
+}
+
+html.light [class*="text-amber-200"],
+html.light [class*="text-amber-300"],
+html.light [class*="text-amber-400"],
+html.light [class*="text-amber-500"] {
+  color: #92400e !important;
+}
+
+html.light [class*="text-rose-200"],
+html.light [class*="text-rose-300"],
+html.light [class*="text-rose-400"] {
+  color: #9f1239 !important;
+}
+
+html.light [class*="text-cyan-200"],
+html.light [class*="text-cyan-300"],
+html.light [class*="text-cyan-400"] {
+  color: #155e75 !important;
+}
+
+html.light [class*="text-purple-100"],
+html.light [class*="text-purple-200"],
+html.light [class*="text-purple-300"] {
+  color: #6b21a8 !important;
+}
+
+/* ============================================================================
+   THEME SYNCHRONIZATION — MATTE DARK MODE (Đen mờ - Chữ sáng rõ nét)
+   ============================================================================ */
+html.dark [class*="bg-slate-950"] {
+  background-color: #141518 !important;
+}
+
+html.dark [class*="bg-slate-900"] {
+  background-color: #1b1d21 !important;
+}
+
+html.dark [class*="bg-slate-800"] {
+  background-color: #24262c !important;
+}
+
+html.dark [class*="border-slate-800"],
+html.dark [class*="border-slate-700"] {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+html.dark [class*="hover:bg-slate-800"]:hover,
+html.dark [class*="hover:bg-slate-900"]:hover {
+  background-color: #2b2e35 !important;
+}
+
+/* Keep solid colored buttons & chat bubbles crisp white text in BOTH themes */
+html.light .bg-indigo-600,
+html.light .bg-indigo-600 *,
+html.light [class*="from-indigo-600"],
+html.light [class*="from-indigo-600"] *,
+html.light .bg-emerald-600,
+html.light .bg-emerald-600 *,
+html.light .bg-rose-600,
+html.light .bg-rose-600 * {
+  color: #ffffff !important;
 }
 
 ::-webkit-scrollbar {
@@ -35,10 +198,10 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.18);
+  background: rgba(128, 134, 145, 0.28);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(128, 134, 145, 0.48);
 }

@@ -422,6 +422,35 @@ def get_project_insights(project_id: str) -> Dict[str, Any]:
             ).fetchall()
         ]
 
+        # Layer & language breakdown for architecture metrics
+        layer_breakdown = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT layer, COUNT(*) AS file_count, COALESCE(SUM(line_count), 0) AS total_lines
+                FROM files
+                WHERE project_id = ?
+                GROUP BY layer
+                ORDER BY total_lines DESC
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
+        language_breakdown = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT language, COUNT(*) AS file_count, COALESCE(SUM(line_count), 0) AS total_lines
+                FROM files
+                WHERE project_id = ?
+                GROUP BY language
+                ORDER BY total_lines DESC
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
     # Mark which FE/BE endpoints are bridged across layers
     fe_norms = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "CONSUMED_FRONTEND"}
     be_norms = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "EXPOSED_BACKEND"}
@@ -438,6 +467,120 @@ def get_project_insights(project_id: str) -> Dict[str, Any]:
         "endpoints": endpoints,
         "hotspots": hotspots,
         "recent_commits": git_info.get("commits", []),
+        "layer_breakdown": layer_breakdown,
+        "language_breakdown": language_breakdown,
+    }
+
+
+@router.get("/projects/{project_id}/git-history")
+def get_project_git_history(
+    project_id: str,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> Dict[str, Any]:
+    """Returns detailed Git commit history with changed file stats for the project."""
+    import git
+
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"])
+
+    if not root_path.exists():
+        return {"is_git_repo": False, "commits": [], "branch": None}
+
+    try:
+        repo = git.Repo(str(root_path), search_parent_directories=True)
+    except Exception:
+        return {"is_git_repo": False, "commits": [], "branch": None}
+
+    try:
+        branch = repo.active_branch.name if not repo.head.is_detached else "HEAD (detached)"
+    except Exception:
+        branch = "HEAD"
+
+    commits: List[Dict[str, Any]] = []
+    try:
+        for commit in repo.iter_commits(max_count=limit):
+            stats_files = commit.stats.files if commit.stats else {}
+            changed_files = [
+                {
+                    "path": fp.replace("\\", "/"),
+                    "insertions": meta.get("insertions", 0),
+                    "deletions": meta.get("deletions", 0),
+                }
+                for fp, meta in list(stats_files.items())[:25]
+            ]
+            commits.append(
+                {
+                    "sha": commit.hexsha,
+                    "short_sha": commit.hexsha[:7],
+                    "message": commit.message.strip(),
+                    "author": getattr(commit.author, "name", "Unknown"),
+                    "authored_at": commit.committed_datetime.isoformat(),
+                    "files_changed": len(stats_files),
+                    "insertions": commit.stats.total.get("insertions", 0) if commit.stats else 0,
+                    "deletions": commit.stats.total.get("deletions", 0) if commit.stats else 0,
+                    "changed_files": changed_files,
+                }
+            )
+    except Exception:
+        return {"is_git_repo": True, "branch": branch, "commits": []}
+
+    return {
+        "is_git_repo": True,
+        "branch": branch,
+        "commits": commits,
+    }
+
+
+@router.get("/projects/{project_id}/git-diff")
+def get_project_git_diff(
+    project_id: str,
+    commit_sha: str = Query(..., min_length=4, max_length=64),
+) -> Dict[str, Any]:
+    """Returns unified diff for a specific Git commit in the project."""
+    import git
+
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"])
+
+    try:
+        repo = git.Repo(str(root_path), search_parent_directories=True)
+        commit = repo.commit(commit_sha)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Commit not found: {exc}")
+
+    parent = commit.parents[0] if commit.parents else git.NULL_TREE
+    diffs = commit.diff(parent, R=True, create_patch=True) if parent != git.NULL_TREE else commit.diff(git.NULL_TREE, create_patch=True)
+
+    files: List[Dict[str, Any]] = []
+    for d in diffs[:20]:
+        file_path = (d.b_path or d.a_path or "unknown").replace("\\", "/")
+        try:
+            raw_patch = d.diff.decode("utf-8", errors="replace") if isinstance(d.diff, (bytes, bytearray)) else str(d.diff or "")
+        except Exception:
+            raw_patch = ""
+        if len(raw_patch) > 12000:
+            raw_patch = raw_patch[:12000] + "\n... [Diff truncated]"
+        files.append(
+            {
+                "path": file_path,
+                "change_type": d.change_type or "M",
+                "patch": raw_patch,
+            }
+        )
+
+    return {
+        "sha": commit.hexsha,
+        "short_sha": commit.hexsha[:7],
+        "message": commit.message.strip(),
+        "author": getattr(commit.author, "name", "Unknown"),
+        "authored_at": commit.committed_datetime.isoformat(),
+        "files": files,
     }
 
 
@@ -631,3 +774,553 @@ async def analyze_codebase_query_stream(req: ChatQueryRequest) -> StreamingRespo
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get("/projects/{project_id}/audit")
+def audit_project_codebase(project_id: str) -> Dict[str, Any]:
+    """Runs static security, quality, and architectural coupling audit on indexed project files."""
+    with db_session() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"])
+
+        file_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT relative_path, layer, language, line_count FROM files WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+        ]
+        endpoints = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.direction, a.http_method, a.raw_path, a.normalized_path, a.line_number, f.relative_path
+                FROM api_endpoints a
+                JOIN files f ON f.id = a.file_id
+                WHERE a.project_id = ?
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+        hotspots = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT s.qualified_name, s.start_line, f.relative_path, COUNT(e.id) AS incoming_refs
+                FROM edges e
+                JOIN symbols s ON s.id = e.target_symbol_id
+                JOIN files f ON f.id = s.file_id
+                WHERE e.project_id = ? AND e.relation_type != 'IMPORTS'
+                GROUP BY s.id
+                HAVING incoming_refs >= 5
+                ORDER BY incoming_refs DESC
+                LIMIT 10
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
+    findings: List[Dict[str, Any]] = []
+    secret_re = re.compile(
+        r"""(?:api_key|secret_key|password|jwt_secret|private_key)\s*[:=]\s*["'][^"']{6,}["']""",
+        re.IGNORECASE,
+    )
+    dangerous_re = re.compile(r"\b(eval|exec)\s*\(|dangerouslySetInnerHTML")
+    todo_re = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b[:\s]*(.*)")
+
+    for f in file_rows:
+        rel = f["relative_path"]
+        loc = f["line_count"] or 0
+        if loc > 400:
+            findings.append(
+                {
+                    "id": f"loc_{rel}",
+                    "severity": "WARNING",
+                    "category": "Maintainability",
+                    "title": f"File quá dài ({loc} dòng)",
+                    "description": "Nên tách module thành các thành phần nhỏ hơn để dễ bảo trì và kiểm thử.",
+                    "file_path": rel,
+                    "line_number": 1,
+                }
+            )
+
+        abs_file = root_path / rel
+        if not abs_file.is_file():
+            continue
+        try:
+            lines = abs_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            continue
+
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if secret_re.search(stripped) and "example" not in rel.lower() and "test" not in rel.lower():
+                findings.append(
+                    {
+                        "id": f"sec_{rel}_{idx}",
+                        "severity": "CRITICAL",
+                        "category": "Security",
+                        "title": "Nghi ngờ hardcode thông tin nhạy cảm",
+                        "description": "Phát hiện giá trị gán trực tiếp cho biến secret/password/key. Nên chuyển sang biến môi trường (.env).",
+                        "file_path": rel,
+                        "line_number": idx,
+                    }
+                )
+            elif dangerous_re.search(stripped):
+                findings.append(
+                    {
+                        "id": f"dng_{rel}_{idx}",
+                        "severity": "CRITICAL",
+                        "category": "Security",
+                        "title": "Sử dụng hàm thực thi động rủi ro cao",
+                        "description": f"Phát hiện lời gọi `{dangerous_re.search(stripped).group(0)}` có thể gây lỗ hổng XSS hoặc Code Injection.",
+                        "file_path": rel,
+                        "line_number": idx,
+                    }
+                )
+            elif todo_re.search(stripped) and len(findings) < 60:
+                m = todo_re.search(stripped)
+                note = m.group(2).strip()[:90] if m else ""
+                findings.append(
+                    {
+                        "id": f"todo_{rel}_{idx}",
+                        "severity": "INFO",
+                        "category": "Tech Debt",
+                        "title": f"Đánh dấu {m.group(1) if m else 'TODO'}",
+                        "description": note or "Cần rà soát lại ghi chú kỹ thuật tại dòng này.",
+                        "file_path": rel,
+                        "line_number": idx,
+                    }
+                )
+
+    # Cross-layer API bridge check
+    fe_keys = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "CONSUMED_FRONTEND"}
+    be_keys = {(e["normalized_path"], e["http_method"]) for e in endpoints if e["direction"] == "EXPOSED_BACKEND"}
+    for ep in endpoints:
+        key = (ep["normalized_path"], ep["http_method"])
+        if ep["direction"] == "CONSUMED_FRONTEND" and key not in be_keys:
+            findings.append(
+                {
+                    "id": f"unbridged_fe_{ep['relative_path']}_{ep['line_number']}",
+                    "severity": "WARNING",
+                    "category": "Architecture",
+                    "title": f"Frontend gọi API chưa khớp Backend ({ep['http_method']} {ep['raw_path']})",
+                    "description": "Không tìm thấy route Backend tương ứng trong AST index. Kiểm tra lại URL hoặc prefix router.",
+                    "file_path": ep["relative_path"],
+                    "line_number": ep["line_number"],
+                }
+            )
+
+    for hs in hotspots:
+        findings.append(
+            {
+                "id": f"hotspot_{hs['relative_path']}_{hs['qualified_name']}",
+                "severity": "INFO",
+                "category": "Coupling",
+                "title": f"High Coupling: {hs['qualified_name']} ({hs['incoming_refs']} callers)",
+                "description": "Symbol có mức độ phụ thuộc vào cao; mọi thay đổi cần chạy regression test kỹ lưỡng.",
+                "file_path": hs["relative_path"],
+                "line_number": hs["start_line"],
+            }
+        )
+
+    sev_order = {"CRITICAL": 0, "WARNING": 1, "INFO": 2}
+    findings.sort(key=lambda x: sev_order.get(x["severity"], 3))
+
+    critical_cnt = sum(1 for x in findings if x["severity"] == "CRITICAL")
+    warning_cnt = sum(1 for x in findings if x["severity"] == "WARNING")
+    info_cnt = sum(1 for x in findings if x["severity"] == "INFO")
+    score = max(15, 100 - critical_cnt * 15 - warning_cnt * 5 - min(15, info_cnt * 1))
+
+    return {
+        "project_id": project_id,
+        "health_score": score,
+        "summary": {
+            "critical": critical_cnt,
+            "warning": warning_cnt,
+            "info": info_cnt,
+            "total_files_scanned": len(file_rows),
+        },
+        "findings": findings[:50],
+    }
+
+
+@router.post("/projects/{project_id}/generate-docs")
+def generate_architecture_docs(project_id: str) -> Dict[str, Any]:
+    """Generates a comprehensive ARCHITECTURE.md onboarding document from the AST & Graph index."""
+    with db_session() as conn:
+        proj = row_to_dict(
+            conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        )
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        layers = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT layer, COUNT(*) AS file_count, COALESCE(SUM(line_count), 0) AS total_lines FROM files WHERE project_id = ? GROUP BY layer ORDER BY total_lines DESC",
+                (project_id,),
+            ).fetchall()
+        ]
+        endpoints = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.direction, a.http_method, a.raw_path, f.relative_path, a.line_number
+                FROM api_endpoints a
+                JOIN files f ON f.id = a.file_id
+                WHERE a.project_id = ?
+                ORDER BY a.direction, a.raw_path
+                LIMIT 30
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+        hotspots = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT s.qualified_name, f.relative_path, s.start_line, COUNT(e.id) AS incoming_refs
+                FROM edges e
+                JOIN symbols s ON s.id = e.target_symbol_id
+                JOIN files f ON f.id = s.file_id
+                WHERE e.project_id = ? AND e.relation_type != 'IMPORTS'
+                GROUP BY s.id
+                ORDER BY incoming_refs DESC
+                LIMIT 8
+                """,
+                (project_id,),
+            ).fetchall()
+        ]
+
+    stats = proj.get("stats_json") or {}
+    lines: List[str] = [
+        f"# Kiến trúc Hệ thống — {proj['name']}",
+        "",
+        f"> Tài liệu được sinh tự động từ **CodeTrace AI AST & Dependency Index** (`{utc_now_iso()}`).",
+        "",
+        "## 1. Tổng quan Dự án",
+        f"- **Nguồn:** `{proj['source_type']}`",
+        f"- **Tổng số file đã index:** `{stats.get('total_files', 0)}`",
+        f"- **Tổng số symbols (Class/Function/Component):** `{stats.get('total_symbols', 0)}`",
+        "",
+        "## 2. Phân bổ theo Tầng Kiến trúc (Layers)",
+        "| Layer | Số lượng File | Tổng dòng code (LOC) |",
+        "| --- | ---: | ---: |",
+    ]
+    for l in layers:
+        lines.append(f"| `{l['layer']}` | {l['file_count']} | {l['total_lines']:,} |")
+
+    lines.extend(
+        [
+            "",
+            "## 3. Sơ đồ Tương tác Xuyên tầng",
+            "```mermaid",
+            "flowchart LR",
+            "  FE[Frontend Layer] -->|HTTP / REST| BE[Backend API & Services]",
+            "  BE -->|ORM / Queries| DB[(Database / Models)]",
+            "```",
+            "",
+            "## 4. Danh mục API Endpoints Chính",
+        ]
+    )
+    if endpoints:
+        for ep in endpoints:
+            lines.append(
+                f"- **[{ep['direction']}]** `{ep['http_method']} {ep['raw_path']}` — `{ep['relative_path']}:L{ep['line_number']}`"
+            )
+    else:
+        lines.append("- *Chưa phát hiện HTTP endpoint nào trong AST index.*")
+
+    lines.extend(["", "## 5. Các Module / Symbol Trọng yếu (High Blast-Radius)"])
+    if hotspots:
+        for hs in hotspots:
+            lines.append(
+                f"- `{hs['qualified_name']}` ({hs['incoming_refs']} callers) — `{hs['relative_path']}:L{hs['start_line']}`"
+            )
+    else:
+        lines.append("- *Chưa có dữ liệu dependency hotspot.*")
+
+    # Optional LLM executive summary enrichment if API key is configured
+    llm_client, llm_mode = _build_llm_client()
+    if llm_client is not None:
+        try:
+            prompt = (
+                f"Viết một đoạn tóm tắt kiến trúc ngắn gọn (4-6 câu bằng tiếng Việt) cho dự án '{proj['name']}' "
+                f"dựa trên các layer: {json.dumps(layers, ensure_ascii=False)} và top symbols: {json.dumps(hotspots[:5], ensure_ascii=False)}."
+            )
+            ai_msg = llm_client.invoke(
+                [
+                    SystemMessage(content="Bạn là Software Architect. Chỉ mô tả dựa trên dữ liệu được cung cấp, không bịa đặt."),
+                    HumanMessage(content=prompt),
+                ]
+            )
+            raw_doc = getattr(ai_msg, "content", None)
+            doc_txt = (
+                "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in raw_doc)
+                if isinstance(raw_doc, list)
+                else str(raw_doc or "")
+            ).strip()
+            if doc_txt:
+                lines.insert(4, doc_txt)
+                lines.insert(5, "")
+        except Exception:
+            pass
+
+    return {
+        "project_id": project_id,
+        "filename": f"{proj['name'].lower().replace(' ', '-')}-ARCHITECTURE.md",
+        "markdown": "\n".join(lines),
+        "llm_mode": llm_mode,
+    }
+
+
+from pydantic import BaseModel
+
+
+class GitCommitRequest(BaseModel):
+    message: str
+    files: Optional[List[str]] = None
+
+
+class GenerateTestsRequest(BaseModel):
+    file_path: str
+
+
+@router.get("/projects/{project_id}/git-status")
+def get_project_git_status(project_id: str) -> Dict[str, Any]:
+    """Returns modified, staged, and untracked files in the project's Git working tree."""
+    import git
+
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"])
+
+    if not root_path.exists():
+        return {"is_git_repo": False, "changes": []}
+
+    try:
+        repo = git.Repo(str(root_path), search_parent_directories=True)
+    except Exception:
+        return {"is_git_repo": False, "changes": []}
+
+    changes: List[Dict[str, str]] = []
+    seen: set[str] = set()
+
+    try:
+        for item in repo.index.diff(None):
+            fp = (item.b_path or item.a_path or "").replace("\\", "/")
+            if fp and fp not in seen:
+                seen.add(fp)
+                changes.append({"path": fp, "status": item.change_type or "M"})
+        for item in repo.index.diff("HEAD"):
+            fp = (item.b_path or item.a_path or "").replace("\\", "/")
+            if fp and fp not in seen:
+                seen.add(fp)
+                changes.append({"path": fp, "status": f"S:{item.change_type or 'M'}"})
+    except Exception:
+        pass
+
+    try:
+        for fp in repo.untracked_files:
+            norm = fp.replace("\\", "/")
+            if norm not in seen:
+                seen.add(norm)
+                changes.append({"path": norm, "status": "??"})
+    except Exception:
+        pass
+
+    return {"is_git_repo": True, "changes": changes[:100]}
+
+
+@router.post("/projects/{project_id}/git-commit")
+def commit_project_changes(project_id: str, payload: GitCommitRequest) -> Dict[str, Any]:
+    """Stages selected files (or all changes) and creates a Git commit."""
+    import git
+
+    msg = payload.message.strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="Commit message cannot be empty")
+
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"]).resolve()
+
+    try:
+        repo = git.Repo(str(root_path), search_parent_directories=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Not a Git repository: {exc}")
+
+    repo_root = Path(repo.working_tree_dir or root_path).resolve()
+    try:
+        if payload.files:
+            safe_paths: List[str] = []
+            for fp in payload.files:
+                candidate = (repo_root / fp).resolve()
+                if not str(candidate).startswith(str(repo_root)):
+                    raise HTTPException(status_code=400, detail=f"Invalid file path: {fp}")
+                safe_paths.append(fp)
+            if safe_paths:
+                repo.git.add("--", *safe_paths)
+        else:
+            repo.git.add(A=True)
+
+        commit = repo.index.commit(msg)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Git commit failed: {exc}")
+
+    return {
+        "sha": commit.hexsha,
+        "short_sha": commit.hexsha[:7],
+        "message": commit.message.strip(),
+        "committed_files": payload.files or ["ALL"],
+    }
+
+
+@router.post("/projects/{project_id}/generate-tests")
+def generate_unit_tests(project_id: str, payload: GenerateTestsRequest) -> Dict[str, Any]:
+    """Generates starter unit tests for a source file based on its AST symbols and source code."""
+    norm_path = payload.file_path.replace("\\", "/").lstrip("/")
+
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        root_path = Path(proj["root_path"]).resolve()
+
+        file_row = conn.execute(
+            "SELECT id, language, layer FROM files WHERE project_id = ? AND relative_path = ?",
+            (project_id, norm_path),
+        ).fetchone()
+        if not file_row:
+            raise HTTPException(status_code=404, detail=f"File not indexed: {norm_path}")
+
+        symbols = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT name, qualified_name, kind, signature, start_line, end_line
+                FROM symbols
+                WHERE file_id = ?
+                ORDER BY start_line ASC
+                """,
+                (file_row["id"],),
+            ).fetchall()
+        ]
+
+    abs_file = (root_path / norm_path).resolve()
+    if not str(abs_file).startswith(str(root_path)) or not abs_file.is_file():
+        raise HTTPException(status_code=404, detail="Source file not found on disk")
+
+    source_text = abs_file.read_text(encoding="utf-8", errors="ignore")[:8000]
+    lang = file_row["language"]
+    base_name = Path(norm_path).stem
+
+    llm_client, llm_mode = _build_llm_client()
+    if llm_client is not None:
+        try:
+            prompt = (
+                f"Hãy viết bộ unit test thực tế, chạy được cho file `{norm_path}` (ngôn ngữ: {lang}).\n"
+                f"Danh sách symbols AST: {json.dumps(symbols[:15], ensure_ascii=False)}\n\n"
+                f"Nội dung mã nguồn:\n```{lang}\n{source_text}\n```\n\n"
+                "Chỉ trả về code test (không giải thích dài dòng), dùng pytest nếu là Python hoặc vitest/jest nếu là TS/JS."
+            )
+            ai_msg = llm_client.invoke(
+                [
+                    SystemMessage(content="Bạn là Senior QA & Software Engineer. Viết unit test sạch, rõ ràng, không bịa đặt import ngoài codebase."),
+                    HumanMessage(content=prompt),
+                ]
+            )
+            raw_test = getattr(ai_msg, "content", None)
+            content = (
+                "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in raw_test)
+                if isinstance(raw_test, list)
+                else str(raw_test or "")
+            ).strip()
+            # Strip markdown code fence if wrapped
+            fence_match = re.match(r"^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$", content)
+            if fence_match:
+                content = fence_match.group(1).strip()
+            if content:
+                test_ext = "py" if lang == "python" else ("ts" if "ts" in lang else "js")
+                test_filename = f"test_{base_name}.{test_ext}" if lang == "python" else f"{base_name}.test.{test_ext}"
+                return {
+                    "file_path": norm_path,
+                    "test_filename": test_filename,
+                    "language": lang,
+                    "test_code": content,
+                    "llm_mode": llm_mode,
+                }
+        except Exception:
+            pass
+
+    # Deterministic AST fallback template
+    testable = [s for s in symbols if s["kind"] in ("function", "method", "class", "component")]
+    if lang == "python":
+        lines = [
+            "import pytest",
+            f"# Auto-generated unit test skeleton for {norm_path}",
+            "",
+        ]
+        if not testable:
+            lines.extend([
+                f"def test_{base_name}_module_loads():",
+                "    assert True",
+            ])
+        else:
+            for s in testable[:12]:
+                fn_name = re.sub(r"[^a-zA-Z0-9_]", "_", s["name"]).lower()
+                lines.extend([
+                    f"def test_{fn_name}_happy_path():",
+                    f"    # Target: {s['qualified_name']} (L{s['start_line']}-L{s['end_line']})",
+                    "    # TODO: Arrange inputs, Act by calling target, Assert expected result",
+                    "    assert True",
+                    "",
+                    f"def test_{fn_name}_edge_case():",
+                    f"    # Verify boundary/error handling for {s['qualified_name']}",
+                    "    assert True",
+                    "",
+                ])
+        test_filename = f"test_{base_name}.py"
+    else:
+        lines = [
+            'import { describe, it, expect } from "vitest";',
+            f"// Auto-generated unit test skeleton for {norm_path}",
+            "",
+            f'describe("{base_name}", () => {{',
+        ]
+        if not testable:
+            lines.extend([
+                '  it("loads module cleanly", () => {',
+                "    expect(true).toBe(true);",
+                "  });",
+            ])
+        else:
+            for s in testable[:12]:
+                lines.extend([
+                    f'  it("handles {s["qualified_name"]} (L{s["start_line"]})", () => {{',
+                    "    // TODO: Arrange, Act, Assert",
+                    "    expect(true).toBe(true);",
+                    "  });",
+                ])
+        lines.append("});")
+        test_ext = "ts" if "ts" in lang else "js"
+        test_filename = f"{base_name}.test.{test_ext}"
+
+    return {
+        "file_path": norm_path,
+        "test_filename": test_filename,
+        "language": lang,
+        "test_code": "\n".join(lines),
+        "llm_mode": "deterministic_ast",
+    }

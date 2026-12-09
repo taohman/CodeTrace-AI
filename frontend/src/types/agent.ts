@@ -230,9 +230,116 @@ export interface GitCommitInsight {
   changed_files: string[];
 }
 
+export interface LayerBreakdownItem {
+  layer: string;
+  file_count: number;
+  total_lines: number;
+}
+
+export interface LanguageBreakdownItem {
+  language: string;
+  file_count: number;
+  total_lines: number;
+}
+
 export interface ProjectInsightsResponse {
   project_id: string;
   endpoints: ApiEndpointInsight[];
   hotspots: HotspotSymbolInsight[];
   recent_commits: GitCommitInsight[];
+  layer_breakdown?: LayerBreakdownItem[];
+  language_breakdown?: LanguageBreakdownItem[];
+}
+
+export interface GitChangedFileStat {
+  path: string;
+  insertions: number;
+  deletions: number;
+}
+
+export interface GitHistoryCommit {
+  sha: string;
+  short_sha: string;
+  message: string;
+  author: string;
+  authored_at: string;
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  changed_files: GitChangedFileStat[];
+}
+
+export interface GitHistoryResponse {
+  is_git_repo: boolean;
+  branch: string | null;
+  commits: GitHistoryCommit[];
+}
+
+export interface GitDiffFileEntry {
+  path: string;
+  change_type: string;
+  patch: string;
+}
+
+export interface GitCommitDiffResponse {
+  sha: string;
+  short_sha: string;
+  message: string;
+  author: string;
+  authored_at: string;
+  files: GitDiffFileEntry[];
+}
+
+export interface AuditFinding {
+  id: string;
+  severity: "CRITICAL" | "WARNING" | "INFO";
+  category: string;
+  title: string;
+  description: string;
+  file_path: string;
+  line_number: number;
+}
+
+export interface ProjectAuditResponse {
+  project_id: string;
+  health_score: number;
+  summary: {
+    critical: number;
+    warning: number;
+    info: number;
+    total_files_scanned: number;
+  };
+  findings: AuditFinding[];
+}
+
+export interface GeneratedDocsResponse {
+  project_id: string;
+  filename: string;
+  markdown: string;
+  llm_mode: string;
+}
+
+export interface GitStatusChange {
+  path: string;
+  status: string;
+}
+
+export interface GitStatusResponse {
+  is_git_repo: boolean;
+  changes: GitStatusChange[];
+}
+
+export interface GitCommitResult {
+  sha: string;
+  short_sha: string;
+  message: string;
+  committed_files: string[];
+}
+
+export interface GeneratedTestResponse {
+  file_path: string;
+  test_filename: string;
+  language: string;
+  test_code: string;
+  llm_mode: string;
 }

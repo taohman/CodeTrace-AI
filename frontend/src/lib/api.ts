@@ -4,9 +4,16 @@ import {
   ConversationSummary,
   FileDetailResponse,
   FileSymbolItem,
+  GeneratedDocsResponse,
+  GeneratedTestResponse,
+  GitCommitDiffResponse,
+  GitCommitResult,
+  GitHistoryResponse,
+  GitStatusResponse,
   LLMSettingsStatus,
   PlanStep,
   PreviewDiffResponse,
+  ProjectAuditResponse,
   ProjectInsightsResponse,
   ProjectRecord,
   ToolExecutionRecord,
@@ -97,6 +104,72 @@ export async function fetchProjectInsights(
   projectId: string
 ): Promise<ProjectInsightsResponse> {
   return handleJson(await fetch(`${API_BASE}/projects/${projectId}/insights`));
+}
+
+export async function fetchProjectGitHistory(
+  projectId: string,
+  limit = 20
+): Promise<GitHistoryResponse> {
+  return handleJson(await fetch(`${API_BASE}/projects/${projectId}/git-history?limit=${limit}`));
+}
+
+export async function fetchProjectGitDiff(
+  projectId: string,
+  commitSha: string
+): Promise<GitCommitDiffResponse> {
+  return handleJson(
+    await fetch(
+      `${API_BASE}/projects/${projectId}/git-diff?commit_sha=${encodeURIComponent(commitSha)}`
+    )
+  );
+}
+
+export async function fetchProjectAudit(
+  projectId: string
+): Promise<ProjectAuditResponse> {
+  return handleJson(await fetch(`${API_BASE}/projects/${projectId}/audit`));
+}
+
+export async function generateProjectDocs(
+  projectId: string
+): Promise<GeneratedDocsResponse> {
+  return handleJson(
+    await fetch(`${API_BASE}/projects/${projectId}/generate-docs`, {
+      method: "POST",
+    })
+  );
+}
+
+export async function fetchProjectGitStatus(
+  projectId: string
+): Promise<GitStatusResponse> {
+  return handleJson(await fetch(`${API_BASE}/projects/${projectId}/git-status`));
+}
+
+export async function commitProjectChanges(
+  projectId: string,
+  payload: { message: string; files?: string[] }
+): Promise<GitCommitResult> {
+  return handleJson(
+    await fetch(`${API_BASE}/projects/${projectId}/git-commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
+export async function generateFileTests(
+  projectId: string,
+  filePath: string
+): Promise<GeneratedTestResponse> {
+  return handleJson(
+    await fetch(`${API_BASE}/projects/${projectId}/generate-tests`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_path: filePath }),
+    })
+  );
 }
 
 export async function fetchProjectFile(projectId: string, path: string): Promise<FileDetailResponse> {
