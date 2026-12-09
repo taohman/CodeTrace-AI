@@ -1,15 +1,27 @@
 "use client";
 
-import React, { useEffect, useId, useState } from "react";
-import { Check, Code2, Copy, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { Check, Code2, Copy, MousePointerClick, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import { FlowNode } from "@/types/agent";
 
 interface MermaidDiagramProps {
   code: string;
   title?: string;
+  nodes?: FlowNode[];
+  onNodeClick?: (node: FlowNode) => void;
 }
 
-export function MermaidDiagram({ code, title }: MermaidDiagramProps) {
+const SEQ_LAYER_ORDER: Record<string, number> = {
+  frontend: 0,
+  backend: 1,
+  database: 2,
+  shared: 3,
+  external: 4,
+};
+
+export function MermaidDiagram({ code, title, nodes, onNodeClick }: MermaidDiagramProps) {
   const reactId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const svgContainerRef = useRef<HTMLDivElement | null>(null);
   const [svgHtml, setSvgHtml] = useState<string>("");
   const [renderError, setRenderError] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number>(1);
@@ -61,6 +73,102 @@ export function MermaidDiagram({ code, title }: MermaidDiagramProps) {
     };
   }, [code, reactId]);
 
+  // Attach interactive click-to-code handlers directly on Mermaid SVG nodes & sequence actors
+  useEffect(() => {
+    const container = svgContainerRef.current;
+    if (!container || !svgHtml || !nodes || nodes.length === 0 || !onNodeClick) {
+      return;
+    }
+
+    const isSequence = code.trim().startsWith("sequenceDiagram");
+    const orderedNodes = isSequence
+      ? [...nodes].sort((a, b) => {
+          const la = SEQ_LAYER_ORDER[a.layer] ?? 9;
+          const lb = SEQ_LAYER_ORDER[b.layer] ?? 9;
+          if (la !== lb) return la - lb;
+          if (a.file_path !== b.file_path) return a.file_path.localeCompare(b.file_path);
+          return a.start_line - b.start_line;
+        })
+      : nodes;
+
+    const cleanupFns: Array<() => void> = [];
+
+    function bindClickable(el: Element, targetNode: FlowNode) {
+      const htmlEl = el as HTMLElement;
+      htmlEl.style.cursor = "pointer";
+      htmlEl.setAttribute(
+        "title",
+        `Open ${targetNode.file_path}:L${targetNode.start_line}-L${targetNode.end_line}`
+      );
+      const onEnter = () => {
+        htmlEl.style.filter = "brightness(1.25)";
+      };
+      const onLeave = () => {
+        htmlEl.style.filter = "";
+      };
+      const onClick = (ev: Event) => {
+        ev.stopPropagation();
+        onNodeClick?.(targetNode);
+      };
+      htmlEl.addEventListener("mouseenter", onEnter);
+      htmlEl.addEventListener("mouseleave", onLeave);
+      htmlEl.addEventListener("click", onClick);
+      cleanupFns.push(() => {
+        htmlEl.removeEventListener("mouseenter", onEnter);
+        htmlEl.removeEventListener("mouseleave", onLeave);
+        htmlEl.removeEventListener("click", onClick);
+      });
+    }
+
+    if (!isSequence) {
+      // Flowchart / Architecture / Dependency nodes: g.node with id="flowchart-N1-..."
+      const flowGroups = container.querySelectorAll("g.node");
+      flowGroups.forEach((g) => {
+        const idAttr = g.getAttribute("id") || "";
+        const m = idAttr.match(/\bN(\d+)\b/);
+        if (m) {
+          const idx = parseInt(m[1], 10) - 1;
+          if (idx >= 0 && idx < orderedNodes.length) {
+            bindClickable(g, orderedNodes[idx]);
+            return;
+          }
+        }
+        const txt = (g.textContent || "").trim();
+        const fallback = orderedNodes.find((n) => txt.includes(n.symbol_name));
+        if (fallback) {
+          bindClickable(g, fallback);
+        }
+      });
+    } else {
+      // SequenceDiagram actor boxes & labels (name="N1" or text content matching symbol)
+      const namedActors = container.querySelectorAll('[name^="N"]');
+      namedActors.forEach((el) => {
+        const nameAttr = el.getAttribute("name") || "";
+        const m = nameAttr.match(/^N(\d+)$/);
+        if (m) {
+          const idx = parseInt(m[1], 10) - 1;
+          if (idx >= 0 && idx < orderedNodes.length) {
+            bindClickable(el.parentElement?.tagName.toLowerCase() === "g" ? el.parentElement : el, orderedNodes[idx]);
+          }
+        }
+      });
+
+      const actorTexts = container.querySelectorAll("text.actor, g.actor, rect.actor");
+      actorTexts.forEach((el) => {
+        const txt = (el.textContent || "").trim();
+        if (!txt) return;
+        const matched = orderedNodes.find((n) => txt.includes(n.symbol_name));
+        if (matched) {
+          bindClickable(el, matched);
+        }
+      });
+    }
+
+    return () => {
+      cleanupFns.forEach((fn) => fn());
+    };
+  }, [svgHtml, nodes, onNodeClick, code]);
+
   async function handleCopy() {
     await navigator.clipboard.writeText(code);
     setCopied(true);
@@ -69,11 +177,19 @@ export function MermaidDiagram({ code, title }: MermaidDiagramProps) {
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-950/90 overflow-hidden">
-      <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/70">
-        <span className="text-xs font-medium text-slate-300 truncate">
-          {title || "Generated Mermaid Architecture & Execution Diagram"}
-        </span>
-        <div className="flex items-center gap-1">
+      <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-900/70 gap-2">
+        <div className="min-w-0">
+          <span className="text-xs font-medium text-slate-300 truncate block">
+            {title || "Generated Mermaid Architecture & Execution Diagram"}
+          </span>
+          {nodes && nodes.length > 0 && onNodeClick && !showRaw && (
+            <span className="text-[10px] text-indigo-300/90 flex items-center gap-1 mt-0.5">
+              <MousePointerClick className="w-3 h-3" />
+              Click any node inside the diagram to jump directly to source code
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
@@ -134,6 +250,7 @@ export function MermaidDiagram({ code, title }: MermaidDiagramProps) {
       ) : (
         <div className="p-4 overflow-auto max-h-[430px] bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px]">
           <div
+            ref={svgContainerRef}
             style={{ transform: `scale(${zoom})`, transformOrigin: "top left" }}
             className="inline-block min-w-full transition-transform duration-150"
             dangerouslySetInnerHTML={{ __html: svgHtml }}

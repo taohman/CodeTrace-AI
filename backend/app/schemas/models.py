@@ -113,3 +113,20 @@ class ChatQueryRequest(BaseModel):
     project_id: str
     query: str
     conversation_id: Optional[str] = None
+
+
+class PreviewDiffRequest(BaseModel):
+    file_path: str
+    symbol_name: Optional[str] = None
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
+    requirement: str
+    proposed_change: str
+
+
+class PreviewDiffResponse(BaseModel):
+    file_path: str
+    is_new_file: bool = False
+    diff_unified: str
+    explanation: str
+    llm_mode: str = "graph_deterministic"

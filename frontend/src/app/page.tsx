@@ -12,6 +12,7 @@ import {
   Database,
   FolderPlus,
   GitCommit,
+  History,
   LayoutGrid,
   Loader2,
   PlusCircle,
@@ -24,8 +25,11 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  deleteConversation,
   deleteProject,
+  fetchConversationDetail,
   fetchLLMSettings,
+  fetchProjectConversations,
   fetchProjectFile,
   fetchProjects,
   fetchProjectTree,
@@ -36,6 +40,7 @@ import {
 import {
   AgentAnalysisResponse,
   ChangeImpactReport,
+  ConversationSummary,
   ExecutionFlowGraph,
   FileDetailResponse,
   LLMSettingsStatus,
@@ -53,6 +58,7 @@ interface ChatTurn {
   id: string;
   query: string;
   response?: AgentAnalysisResponse;
+  streamingAnswer?: string;
   livePlan: PlanStep[];
   liveTools: ToolExecutionRecord[];
   liveStatus?: string;
@@ -102,6 +108,8 @@ export default function WorkspacePage() {
   const [activeImpact, setActiveImpact] = useState<ChangeImpactReport | null>(null);
 
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState<boolean>(false);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [expandedToolsMap, setExpandedToolsMap] = useState<Record<string, boolean>>({});
   const [queryInput, setQueryInput] = useState<string>("");
@@ -109,20 +117,98 @@ export default function WorkspacePage() {
   const [reindexing, setReindexing] = useState<boolean>(false);
   const [bootstrapping, setBootstrapping] = useState<boolean>(true);
 
-  const selectProject = useCallback(async (proj: ProjectRecord) => {
-    setActiveProject(proj);
-    setConversationId(null);
-    setTurns([]);
-    setActiveFlow(null);
-    setActiveImpact(null);
-    setActiveFile(null);
-    try {
-      const treeData = await fetchProjectTree(proj.id);
-      setTree(treeData.tree);
-    } catch {
-      setTree([]);
-    }
-  }, []);
+  const restoreConversationMessages = useCallback(
+    async (convId: string) => {
+      try {
+        const detail = await fetchConversationDetail(convId);
+        const restoredTurns: ChatTurn[] = [];
+        let latestFlow: ExecutionFlowGraph | null = null;
+        let latestImpact: ChangeImpactReport | null = null;
+
+        for (const msg of detail.messages) {
+          if (msg.role === "user") {
+            restoredTurns.push({
+              id: msg.id,
+              query: msg.content,
+              livePlan: [],
+              liveTools: [],
+              isStreaming: false,
+            });
+          } else if (msg.role === "assistant" && restoredTurns.length > 0) {
+            const lastTurn = restoredTurns[restoredTurns.length - 1];
+            const trace =
+              msg.agent_trace_json && "intent" in msg.agent_trace_json
+                ? (msg.agent_trace_json as AgentAnalysisResponse)
+                : undefined;
+            lastTurn.response = trace || {
+              conversation_id: convId,
+              message_id: msg.id,
+              intent: "FLOW_TRACE",
+              reused_cached_flow: false,
+              plan: [],
+              tool_calls: [],
+              answer_markdown: msg.content,
+              citations: [],
+              llm_mode: "restored",
+            };
+            lastTurn.livePlan = lastTurn.response.plan || [];
+            lastTurn.liveTools = lastTurn.response.tool_calls || [];
+            if (lastTurn.response.execution_flow) {
+              latestFlow = lastTurn.response.execution_flow;
+            }
+            if (lastTurn.response.change_impact) {
+              latestImpact = lastTurn.response.change_impact;
+            }
+          }
+        }
+
+        setConversationId(convId);
+        setTurns(restoredTurns);
+        setActiveFlow(latestFlow);
+        setActiveImpact(latestImpact);
+        setInspectorTab(latestImpact ? "impact" : "flow");
+        setShowHistoryDrawer(false);
+      } catch {
+        // Ignore missing conversation
+      }
+    },
+    []
+  );
+
+  const selectProject = useCallback(
+    async (proj: ProjectRecord, autoRestoreSession = true) => {
+      setActiveProject(proj);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("codetrace_active_project_id", proj.id);
+      }
+      setConversationId(null);
+      setTurns([]);
+      setActiveFlow(null);
+      setActiveImpact(null);
+      setActiveFile(null);
+      setShowHistoryDrawer(false);
+      try {
+        const [treeData, convList] = await Promise.all([
+          fetchProjectTree(proj.id),
+          fetchProjectConversations(proj.id).catch(() => []),
+        ]);
+        setTree(treeData.tree);
+        setConversations(convList);
+
+        if (autoRestoreSession && typeof window !== "undefined" && convList.length > 0) {
+          const savedConvId = window.localStorage.getItem(`codetrace_active_conv_${proj.id}`);
+          const targetConv = convList.find((c) => c.id === savedConvId) || (savedConvId === "__new__" ? null : convList[0]);
+          if (targetConv) {
+            await restoreConversationMessages(targetConv.id);
+          }
+        }
+      } catch {
+        setTree([]);
+        setConversations([]);
+      }
+    },
+    [restoreConversationMessages]
+  );
 
   useEffect(() => {
     async function init() {
@@ -134,7 +220,12 @@ export default function WorkspacePage() {
         setProjects(projList);
         setLlmStatus(llmCfg);
         if (projList.length > 0) {
-          await selectProject(projList[0]);
+          const savedProjId =
+            typeof window !== "undefined"
+              ? window.localStorage.getItem("codetrace_active_project_id")
+              : null;
+          const initialProj = projList.find((p) => p.id === savedProjId) || projList[0];
+          await selectProject(initialProj, true);
         }
       } finally {
         setBootstrapping(false);
@@ -198,6 +289,25 @@ export default function WorkspacePage() {
     }
   }
 
+  async function handleLoadConversation(convId: string) {
+    if (!activeProject) return;
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(`codetrace_active_conv_${activeProject.id}`, convId);
+    }
+    await restoreConversationMessages(convId);
+  }
+
+  async function handleDeleteConversation(convId: string) {
+    if (!activeProject) return;
+    await deleteConversation(convId);
+    const convList = await fetchProjectConversations(activeProject.id).catch(() => []);
+    setConversations(convList);
+    if (conversationId === convId) {
+      setConversationId(null);
+      setTurns([]);
+    }
+  }
+
   async function handleRunQuery(customPrompt?: string) {
     const q = (customPrompt ?? queryInput).trim();
     if (!q || !activeProject || isBusy) return;
@@ -207,6 +317,7 @@ export default function WorkspacePage() {
     const newTurn: ChatTurn = {
       id: turnId,
       query: q,
+      streamingAnswer: "",
       livePlan: [],
       liveTools: [],
       liveStatus: "Analyzing intent & querying Codebase Knowledge Index...",
@@ -240,8 +351,30 @@ export default function WorkspacePage() {
               )
             );
           },
+          onToken: (delta) => {
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === turnId
+                  ? {
+                      ...t,
+                      streamingAnswer: (t.streamingAnswer || "") + delta,
+                      liveStatus: "Đang viết phân tích trực tiếp...",
+                    }
+                  : t
+              )
+            );
+          },
           onComplete: (response) => {
             setConversationId(response.conversation_id);
+            if (typeof window !== "undefined") {
+              window.localStorage.setItem(
+                `codetrace_active_conv_${activeProject.id}`,
+                response.conversation_id
+              );
+            }
+            fetchProjectConversations(activeProject.id)
+              .then((list) => setConversations(list))
+              .catch(() => {});
             setTurns((prev) =>
               prev.map((t) =>
                 t.id === turnId
@@ -368,17 +501,37 @@ export default function WorkspacePage() {
 
         <div className="flex items-center gap-2 shrink-0">
           {activeProject && (
-            <button
-              type="button"
-              onClick={() => {
-                setConversationId(null);
-                setTurns([]);
-              }}
-              className="px-2.5 py-1.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-xs text-slate-300 flex items-center gap-1.5"
-            >
-              <PlusCircle className="w-3.5 h-3.5 text-indigo-400" />
-              New Analysis
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowHistoryDrawer((s) => !s);
+                  setShowDashboardDrawer(false);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 transition-colors ${
+                  showHistoryDrawer
+                    ? "border-indigo-500 bg-indigo-500/15 text-indigo-200"
+                    : "border-slate-800 hover:bg-slate-900 text-slate-300"
+                }`}
+              >
+                <History className="w-3.5 h-3.5 text-indigo-400" />
+                History ({conversations.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConversationId(null);
+                  setTurns([]);
+                  if (typeof window !== "undefined" && activeProject) {
+                    window.localStorage.setItem(`codetrace_active_conv_${activeProject.id}`, "__new__");
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-xs text-slate-300 flex items-center gap-1.5"
+              >
+                <PlusCircle className="w-3.5 h-3.5 text-indigo-400" />
+                New Analysis
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -398,6 +551,66 @@ export default function WorkspacePage() {
           </button>
         </div>
       </header>
+
+      {/* COLLAPSIBLE SAVED CONVERSATION HISTORY DRAWER */}
+      {showHistoryDrawer && activeProject && (
+        <div className="border-b border-slate-800 bg-slate-900/95 px-5 py-3.5 shadow-xl z-20">
+          <div className="flex items-center justify-between mb-2.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Saved Investigations for {activeProject.name} ({conversations.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(false)}
+              className="text-xs text-slate-400 hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+          {conversations.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No saved analysis sessions for this project yet.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-52 overflow-y-auto">
+              {conversations.map((c) => {
+                const isSelected = conversationId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-all ${
+                      isSelected
+                        ? "border-indigo-500 bg-indigo-500/15"
+                        : "border-slate-800 bg-slate-950/80 hover:border-slate-700"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleLoadConversation(c.id)}
+                      className="text-left flex-1 min-w-0"
+                    >
+                      <div className="text-xs font-medium text-slate-100 truncate">
+                        {c.title}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        {new Date(c.updated_at).toLocaleString()}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteConversation(c.id)}
+                      className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
+                      title="Delete Conversation"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* COLLAPSIBLE PROJECT DASHBOARD DRAWER (VIEW 1) */}
       {showDashboardDrawer && (
@@ -681,6 +894,16 @@ export default function WorkspacePage() {
                           </div>
                         )}
 
+                        {/* Live Streaming Token Answer (before complete event) */}
+                        {turn.isStreaming && turn.streamingAnswer && (
+                          <div className="pt-1">
+                            <MarkdownRenderer
+                              content={turn.streamingAnswer}
+                              onOpenFileRef={handleOpenFile}
+                            />
+                          </div>
+                        )}
+
                         {/* Final Grounded Synthesis Markdown */}
                         {turn.response && (
                           <div className="pt-1 space-y-3">
@@ -762,6 +985,7 @@ export default function WorkspacePage() {
           {/* RIGHT COLUMN (col-span-4 xl:col-span-5): MERMAID FLOW, IMPACT & CODE VIEWER */}
           <div className="col-span-4 xl:col-span-5 min-h-0 overflow-hidden">
             <VisualInspectorPane
+              projectId={activeProject.id}
               activeTab={inspectorTab}
               onTabChange={setInspectorTab}
               executionFlow={activeFlow}

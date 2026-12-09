@@ -42,10 +42,23 @@ def _resolve_import_to_file(
         norm_base = "/".join(parts)
         for ext in ("", ".ts", ".tsx", ".js", ".jsx", ".py", "/index.ts", "/index.tsx", "/index.js", "/__init__.py"):
             candidates.append(norm_base + ext)
+    elif "::" in module_path:
+        # Rust crate::domain::contract::lifecycle -> domain/contract/lifecycle.rs or mod.rs
+        rs_clean = module_path.removeprefix("crate::").removeprefix("self::").removeprefix("super::")
+        rs_segs = rs_clean.split("::")
+        for trim in (rs_segs, rs_segs[:-1]):
+            if not trim:
+                continue
+            rs_path = "/".join(trim)
+            candidates.extend([f"{rs_path}.rs", f"{rs_path}/mod.rs", f"src/{rs_path}.rs", f"src/{rs_path}/mod.rs"])
     else:
         dotted_as_path = module_path.replace(".", "/")
-        for ext in (".py", ".ts", ".tsx", ".js", "/__init__.py", "/index.ts"):
+        for ext in (".py", ".ts", ".tsx", ".js", ".java", ".go", "/__init__.py", "/index.ts"):
             candidates.append(dotted_as_path + ext)
+        if "/" in module_path:
+            # Go package directory match
+            pkg_tail = module_path.split("/")[-1]
+            candidates.append(f"{module_path}/{pkg_tail}.go")
 
     for cand in candidates:
         if cand in all_rel_paths:
@@ -598,6 +611,18 @@ class CodebaseIndexBuilder:
             frameworks.append("Prisma")
         if "axios" in joined_sample:
             frameworks.append("Axios")
+        if "axum" in joined_sample:
+            frameworks.append("Axum")
+        if "actix_web" in joined_sample or "actix-web" in joined_sample:
+            frameworks.append("Actix-web")
+        if "sqlx" in joined_sample:
+            frameworks.append("SQLx")
+        if "springframework" in joined_sample:
+            frameworks.append("Spring Boot")
+        if "gin-gonic" in joined_sample:
+            frameworks.append("Gin")
+        if "gorm.io" in joined_sample:
+            frameworks.append("GORM")
 
         return {
             "primary_languages": sorted(lang_counts.keys(), key=lambda k: lang_counts[k], reverse=True),

@@ -1,9 +1,12 @@
 import {
   AgentAnalysisResponse,
+  ConversationMessageRecord,
+  ConversationSummary,
   FileDetailResponse,
   FileSymbolItem,
   LLMSettingsStatus,
   PlanStep,
+  PreviewDiffResponse,
   ProjectRecord,
   ToolExecutionRecord,
   TreeNode,
@@ -128,6 +131,47 @@ export async function saveLLMSettings(payload: {
   );
 }
 
+export async function fetchProjectConversations(
+  projectId: string
+): Promise<ConversationSummary[]> {
+  const data = await handleJson<{ conversations: ConversationSummary[] }>(
+    await fetch(`${API_BASE}/projects/${projectId}/conversations`)
+  );
+  return data.conversations;
+}
+
+export async function fetchConversationDetail(
+  conversationId: string
+): Promise<{ conversation: ConversationSummary; messages: ConversationMessageRecord[] }> {
+  return handleJson(await fetch(`${API_BASE}/conversations/${conversationId}`));
+}
+
+export async function deleteConversation(conversationId: string): Promise<void> {
+  await handleJson(
+    await fetch(`${API_BASE}/conversations/${conversationId}`, { method: "DELETE" })
+  );
+}
+
+export async function previewFileDiff(
+  projectId: string,
+  payload: {
+    file_path: string;
+    symbol_name?: string | null;
+    start_line?: number | null;
+    end_line?: number | null;
+    requirement: string;
+    proposed_change: string;
+  }
+): Promise<PreviewDiffResponse> {
+  return handleJson(
+    await fetch(`${API_BASE}/projects/${projectId}/preview-diff`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
 export async function streamAgentQuery(
   params: {
     project_id: string;
@@ -138,6 +182,7 @@ export async function streamAgentQuery(
     onStatus?: (stage: string, message: string) => void;
     onPlan?: (plan: PlanStep[]) => void;
     onToolCall?: (toolCall: ToolExecutionRecord) => void;
+    onToken?: (delta: string) => void;
     onComplete?: (response: AgentAnalysisResponse) => void;
     onError?: (err: string) => void;
   }
@@ -177,6 +222,8 @@ export async function streamAgentQuery(
           callbacks.onPlan?.(evt.plan);
         } else if (evt.type === "tool_call") {
           callbacks.onToolCall?.(evt.tool_call);
+        } else if (evt.type === "token") {
+          callbacks.onToken?.(evt.delta || "");
         } else if (evt.type === "complete") {
           callbacks.onComplete?.(evt.response);
         } else if (evt.type === "error") {

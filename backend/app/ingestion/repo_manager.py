@@ -69,9 +69,14 @@ EXTENSION_LANGUAGE_MAP: Dict[str, str] = {
     ".jsx": "jsx",
     ".mjs": "javascript",
     ".cjs": "javascript",
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
     ".json": "json",
     ".sql": "sql",
     ".prisma": "prisma",
+    ".toml": "toml",
+    ".xml": "xml",
     ".md": "markdown",
     ".yml": "yaml",
     ".yaml": "yaml",
@@ -141,16 +146,30 @@ def classify_file_layer(relative_path: str, language: str, content: str) -> str:
     if (
         "tests" in parts
         or "__tests__" in parts
-        or p_lower.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "_test.py"))
+        or p_lower.endswith(
+            (
+                ".test.ts",
+                ".test.tsx",
+                ".spec.ts",
+                ".spec.tsx",
+                "_test.py",
+                "_test.go",
+                "test.java",
+                "tests.java",
+            )
+        )
         or Path(p_lower).name.startswith("test_")
     ):
         return "test"
 
-    if language in {"json", "yaml", "markdown"} or Path(p_lower).name in {
+    if language in {"json", "yaml", "markdown", "toml", "xml"} or Path(p_lower).name in {
         "package.json",
         "tsconfig.json",
         "pyproject.toml",
         "requirements.txt",
+        "cargo.toml",
+        "go.mod",
+        "pom.xml",
         "dockerfile",
     }:
         return "config"
@@ -163,12 +182,15 @@ def classify_file_layer(relative_path: str, language: str, content: str) -> str:
         or language in {"sql", "prisma"}
         or "__tablename__" in content
         or "declarative_base" in content
-        or "@Entity(" in content
+        or "@Entity" in content
+        or "sqlx::FromRow" in content
+        or "diesel::table!" in content
     ):
         return "database"
 
     if (
         "frontend" in parts
+        or "fe" in parts
         or "client" in parts
         or "components" in parts
         or "pages" in parts
@@ -181,11 +203,14 @@ def classify_file_layer(relative_path: str, language: str, content: str) -> str:
 
     if (
         "backend" in parts
+        or "be" in parts
         or "server" in parts
         or "controllers" in parts
         or "routes" in parts
         or "routers" in parts
         or "repositories" in parts
+        or "handlers" in parts
+        or language in {"rust", "go", "java"}
         or "fastapi" in content.lower()
         or "express" in content.lower()
         or "sqlalchemy" in content.lower()

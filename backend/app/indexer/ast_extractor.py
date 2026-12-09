@@ -2,8 +2,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
+import tree_sitter_go as tsgo
+import tree_sitter_java as tsjava
 import tree_sitter_javascript as tsjavascript
 import tree_sitter_python as tspython
+import tree_sitter_rust as tsrust
 import tree_sitter_typescript as tstypescript
 from tree_sitter import Language, Node, Parser
 
@@ -11,6 +14,9 @@ PY_LANGUAGE = Language(tspython.language())
 TS_LANGUAGE = Language(tstypescript.language_typescript())
 TSX_LANGUAGE = Language(tstypescript.language_tsx())
 JS_LANGUAGE = Language(tsjavascript.language())
+RUST_LANGUAGE = Language(tsrust.language())
+GO_LANGUAGE = Language(tsgo.language())
+JAVA_LANGUAGE = Language(tsjava.language())
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
 HTTP_CLIENT_OBJECTS = {"axios", "api", "apiClient", "http", "httpClient", "client", "request"}
@@ -114,6 +120,16 @@ class TreeSitterASTExtractor:
             return self._extract_python(content)
         if language in {"typescript", "tsx", "javascript", "jsx"}:
             return self._extract_ts_js(content, language)
+        if language == "rust":
+            return self._extract_rust(content)
+        if language == "go":
+            return self._extract_go(content)
+        if language == "java":
+            return self._extract_java(content)
+        if language == "sql":
+            return self._extract_sql(content)
+        if language == "prisma":
+            return self._extract_prisma(content)
         return FileASTResult()
 
     # -------------------------------------------------------------------------
@@ -827,3 +843,535 @@ class TreeSitterASTExtractor:
 
         for child in node.children:
             self._walk_ts_calls(child, caller_qname, source_bytes, lines, result)
+
+    # -------------------------------------------------------------------------
+    # RUST AST EXTRACTION (Actix-web, Axum, SQLx, SeaORM, Diesel)
+    # -------------------------------------------------------------------------
+    def _extract_rust(self, content: str) -> FileASTResult:
+        result = FileASTResult()
+        source_bytes = content.encode("utf-8")
+        lines = content.splitlines()
+        tree = _make_parser(RUST_LANGUAGE).parse(source_bytes)
+        root = tree.root_node
+
+        pending_attrs: List[Tuple[str, int]] = []
+        for child in root.children:
+            if child.type == "attribute_item":
+                pending_attrs.append((_node_text(child, source_bytes).strip(), child.start_point[0] + 1))
+                continue
+
+            attrs = pending_attrs
+            pending_attrs = []
+
+            if child.type == "use_declaration":
+                use_text = _node_text(child, source_bytes).strip().removeprefix("pub ").removeprefix("use ").rstrip(";").strip()
+                line = child.start_point[0] + 1
+                base_mod = use_text.split("::{")[0].strip()
+                last_seg = base_mod.split("::")[-1].strip()
+                if last_seg and last_seg != "*":
+                    result.imports.append(ExtractedImport(base_mod, last_seg, last_seg, line))
+
+            elif child.type in {"struct_item", "enum_item", "trait_item"}:
+                name = _node_text(child.child_by_field_name("name"), source_bytes)
+                if not name:
+                    continue
+                start_line = attrs[0][1] if attrs else (child.start_point[0] + 1)
+                end_line = child.end_point[0] + 1
+                attr_blob = " ".join(a[0] for a in attrs)
+                is_model = any(k in attr_blob for k in ("FromRow", "Queryable", "DeriveEntityModel", "table_name"))
+                kind = "model" if is_model else ("interface" if child.type == "trait_item" else "class")
+                kw = child.type.split("_")[0]
+                result.symbols.append(
+                    ExtractedSymbol(
+                        name=name,
+                        qualified_name=name,
+                        kind=kind,
+                        start_line=start_line,
+                        end_line=end_line,
+                        signature=f"{kw} {name}",
+                        docstring=attr_blob[:140] if is_model else "",
+                        snippet=_symbol_snippet(lines, start_line, end_line),
+                    )
+                )
+
+            elif child.type == "function_item":
+                self._parse_rust_fn(child, attrs, None, source_bytes, lines, result)
+
+            elif child.type == "impl_item":
+                type_node = child.child_by_field_name("type")
+                impl_type = _node_text(type_node, source_bytes).split("<")[0].strip()
+                body = child.child_by_field_name("body")
+                if body is not None and impl_type:
+                    m_attrs: List[Tuple[str, int]] = []
+                    for member in body.children:
+                        if member.type == "attribute_item":
+                            m_attrs.append((_node_text(member, source_bytes).strip(), member.start_point[0] + 1))
+                            continue
+                        if member.type == "function_item":
+                            self._parse_rust_fn(member, m_attrs, impl_type, source_bytes, lines, result)
+                        m_attrs = []
+
+        return result
+
+    def _parse_rust_fn(
+        self,
+        fn_node: Node,
+        attrs: List[Tuple[str, int]],
+        impl_type: Optional[str],
+        source_bytes: bytes,
+        lines: List[str],
+        result: FileASTResult,
+    ) -> None:
+        fn_name = _node_text(fn_node.child_by_field_name("name"), source_bytes)
+        if not fn_name:
+            return
+        qname = f"{impl_type}.{fn_name}" if impl_type else fn_name
+        params = _node_text(fn_node.child_by_field_name("parameters"), source_bytes)
+        ret = _node_text(fn_node.child_by_field_name("return_type"), source_bytes)
+        ret_str = f" -> {ret}" if ret else ""
+        start_line = attrs[0][1] if attrs else (fn_node.start_point[0] + 1)
+        end_line = fn_node.end_point[0] + 1
+        kind = "method" if impl_type else "function"
+
+        # Actix-web / Rocket route attributes: #[get("/api/contracts/{id}")]
+        for attr_txt, attr_line in attrs:
+            m = re.search(r"#\[(?:[A-Za-z0-9_]+::)?(get|post|put|patch|delete)\(\s*\"([^\"]+)\"", attr_txt)
+            if m:
+                kind = "route"
+                raw_path = m.group(2)
+                result.endpoints.append(
+                    ExtractedEndpoint(
+                        direction="EXPOSED_BACKEND",
+                        http_method=m.group(1).upper(),
+                        raw_path=raw_path,
+                        normalized_path=normalize_api_path(raw_path),
+                        symbol_qualified_name=qname,
+                        line=attr_line,
+                    )
+                )
+
+        result.symbols.append(
+            ExtractedSymbol(
+                name=fn_name,
+                qualified_name=qname,
+                kind=kind,
+                start_line=start_line,
+                end_line=end_line,
+                signature=f"fn {fn_name}{params}{ret_str}",
+                docstring="",
+                snippet=_symbol_snippet(lines, start_line, end_line),
+            )
+        )
+        body = fn_node.child_by_field_name("body")
+        if body is not None:
+            self._walk_rust_calls(body, qname, impl_type, source_bytes, lines, result)
+
+    def _walk_rust_calls(
+        self,
+        node: Node,
+        caller_qname: str,
+        impl_type: Optional[str],
+        source_bytes: bytes,
+        lines: List[str],
+        result: FileASTResult,
+    ) -> None:
+        if node.type == "call_expression":
+            fn_node = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+            call_line = node.start_point[0] + 1
+            snippet = _line_snippet(lines, call_line)
+
+            if fn_node is not None:
+                if fn_node.type == "identifier":
+                    callee = _node_text(fn_node, source_bytes)
+                    if callee not in {"Ok", "Err", "Some", "None", "vec", "format"}:
+                        result.calls.append(
+                            ExtractedCall(caller_qname, callee, None, "CALLS", call_line, snippet)
+                        )
+                elif fn_node.type == "scoped_identifier":
+                    path_txt = _node_text(fn_node.child_by_field_name("path"), source_bytes)
+                    name_txt = _node_text(fn_node.child_by_field_name("name"), source_bytes)
+                    recv = impl_type if path_txt == "Self" else path_txt.split("::")[-1]
+                    if name_txt not in {"new", "from", "default"}:
+                        result.calls.append(
+                            ExtractedCall(caller_qname, name_txt, recv or None, "CALLS", call_line, snippet)
+                        )
+                elif fn_node.type == "field_expression":
+                    val_txt = _node_text(fn_node.child_by_field_name("value"), source_bytes)
+                    field_txt = _node_text(fn_node.child_by_field_name("field"), source_bytes)
+                    # Detect Axum .route("/api/...", get(handler).post(create_handler))
+                    if field_txt == "route" and args_node is not None:
+                        args_txt = _node_text(args_node, source_bytes)
+                        pm = re.search(r'"(/[^"]*)"', args_txt)
+                        if pm:
+                            raw_path = pm.group(1)
+                            verbs = re.findall(r"\b(get|post|put|patch|delete)\(\s*([A-Za-z0-9_:]+)\s*\)", args_txt)
+                            if verbs:
+                                for verb, handler_ref in verbs:
+                                    h_short = handler_ref.split("::")[-1]
+                                    result.endpoints.append(
+                                        ExtractedEndpoint(
+                                            direction="EXPOSED_BACKEND",
+                                            http_method=verb.upper(),
+                                            raw_path=raw_path,
+                                            normalized_path=normalize_api_path(raw_path),
+                                            symbol_qualified_name=h_short,
+                                            line=call_line,
+                                        )
+                                    )
+                                    result.calls.append(
+                                        ExtractedCall(caller_qname, h_short, None, "CALLS", call_line, snippet)
+                                    )
+                            else:
+                                result.endpoints.append(
+                                    ExtractedEndpoint(
+                                        direction="EXPOSED_BACKEND",
+                                        http_method="ANY",
+                                        raw_path=raw_path,
+                                        normalized_path=normalize_api_path(raw_path),
+                                        symbol_qualified_name=caller_qname,
+                                        line=call_line,
+                                    )
+                                )
+                    elif field_txt not in {"clone", "unwrap", "expect", "into", "to_string", "as_str", "map", "ok"}:
+                        recv = impl_type if val_txt == "self" else (val_txt.split(".")[-1] if "." in val_txt else None)
+                        result.calls.append(
+                            ExtractedCall(caller_qname, field_txt, recv, "CALLS", call_line, snippet)
+                        )
+
+        for child in node.children:
+            self._walk_rust_calls(child, caller_qname, impl_type, source_bytes, lines, result)
+
+    # -------------------------------------------------------------------------
+    # GO AST EXTRACTION (Gin, Echo, Chi, Fiber, GORM, net/http)
+    # -------------------------------------------------------------------------
+    def _extract_go(self, content: str) -> FileASTResult:
+        result = FileASTResult()
+        source_bytes = content.encode("utf-8")
+        lines = content.splitlines()
+        tree = _make_parser(GO_LANGUAGE).parse(source_bytes)
+        root = tree.root_node
+
+        for child in root.children:
+            if child.type == "import_declaration":
+                for sub in child.children:
+                    specs = [sub] if sub.type == "import_spec" else [c for c in sub.children if c.type == "import_spec"]
+                    for sp in specs:
+                        p_txt = _node_text(sp.child_by_field_name("path"), source_bytes).strip('"')
+                        alias_node = sp.child_by_field_name("name")
+                        alias = _node_text(alias_node, source_bytes) if alias_node else p_txt.split("/")[-1]
+                        if p_txt:
+                            result.imports.append(ExtractedImport(p_txt, alias, alias, sp.start_point[0] + 1))
+
+            elif child.type == "type_declaration":
+                for spec in child.children:
+                    if spec.type == "type_spec":
+                        t_name = _node_text(spec.child_by_field_name("name"), source_bytes)
+                        t_type = spec.child_by_field_name("type")
+                        t_body = _node_text(t_type, source_bytes)
+                        if not t_name:
+                            continue
+                        s_line = spec.start_point[0] + 1
+                        e_line = spec.end_point[0] + 1
+                        is_model = "gorm:" in t_body or "gorm.Model" in t_body or 'db:"' in t_body
+                        kind = "model" if is_model else ("interface" if t_type and t_type.type == "interface_type" else "class")
+                        result.symbols.append(
+                            ExtractedSymbol(
+                                name=t_name,
+                                qualified_name=t_name,
+                                kind=kind,
+                                start_line=s_line,
+                                end_line=e_line,
+                                signature=f"type {t_name}",
+                                docstring="",
+                                snippet=_symbol_snippet(lines, s_line, e_line),
+                            )
+                        )
+
+            elif child.type in {"function_declaration", "method_declaration"}:
+                fn_name = _node_text(child.child_by_field_name("name"), source_bytes)
+                if not fn_name:
+                    continue
+                recv_type: Optional[str] = None
+                if child.type == "method_declaration":
+                    recv_txt = _node_text(child.child_by_field_name("receiver"), source_bytes)
+                    m_recv = re.search(r"\*?\b([A-Z][A-Za-z0-9_]*)\b", recv_txt)
+                    if m_recv:
+                        recv_type = m_recv.group(1)
+                qname = f"{recv_type}.{fn_name}" if recv_type else fn_name
+                params = _node_text(child.child_by_field_name("parameters"), source_bytes)
+                s_line = child.start_point[0] + 1
+                e_line = child.end_point[0] + 1
+                result.symbols.append(
+                    ExtractedSymbol(
+                        name=fn_name,
+                        qualified_name=qname,
+                        kind="method" if recv_type else "function",
+                        start_line=s_line,
+                        end_line=e_line,
+                        signature=f"func {qname}{params}",
+                        docstring="",
+                        snippet=_symbol_snippet(lines, s_line, e_line),
+                    )
+                )
+                body = child.child_by_field_name("body")
+                if body is not None:
+                    self._walk_go_calls(body, qname, recv_type, source_bytes, lines, result)
+
+        return result
+
+    def _walk_go_calls(
+        self,
+        node: Node,
+        caller_qname: str,
+        recv_type: Optional[str],
+        source_bytes: bytes,
+        lines: List[str],
+        result: FileASTResult,
+    ) -> None:
+        if node.type == "call_expression":
+            fn_node = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+            call_line = node.start_point[0] + 1
+            snippet = _line_snippet(lines, call_line)
+            if fn_node is not None:
+                if fn_node.type == "identifier":
+                    callee = _node_text(fn_node, source_bytes)
+                    if callee not in {"len", "make", "append", "new", "panic"}:
+                        result.calls.append(ExtractedCall(caller_qname, callee, None, "CALLS", call_line, snippet))
+                elif fn_node.type == "selector_expression":
+                    op_txt = _node_text(fn_node.child_by_field_name("operand"), source_bytes)
+                    fld_txt = _node_text(fn_node.child_by_field_name("field"), source_bytes)
+                    if fld_txt.lower() in HTTP_METHODS | {"handlefunc", "handle"} and args_node is not None:
+                        args_txt = _node_text(args_node, source_bytes)
+                        pm = re.search(r'"(/[^"]*)"', args_txt)
+                        if pm:
+                            raw_path = pm.group(1)
+                            verb = "ANY" if fld_txt.lower().startswith("handle") else fld_txt.upper()
+                            result.endpoints.append(
+                                ExtractedEndpoint(
+                                    direction="EXPOSED_BACKEND",
+                                    http_method=verb,
+                                    raw_path=raw_path,
+                                    normalized_path=normalize_api_path(raw_path),
+                                    symbol_qualified_name=caller_qname,
+                                    line=call_line,
+                                )
+                            )
+                    if op_txt not in {"fmt", "strings", "strconv", "time", "json", "errors"}:
+                        result.calls.append(
+                            ExtractedCall(caller_qname, fld_txt, op_txt, "CALLS", call_line, snippet)
+                        )
+
+        for child in node.children:
+            self._walk_go_calls(child, caller_qname, recv_type, source_bytes, lines, result)
+
+    # -------------------------------------------------------------------------
+    # JAVA AST EXTRACTION (Spring Boot @RestController, @Service, JPA @Entity)
+    # -------------------------------------------------------------------------
+    def _extract_java(self, content: str) -> FileASTResult:
+        result = FileASTResult()
+        source_bytes = content.encode("utf-8")
+        lines = content.splitlines()
+        tree = _make_parser(JAVA_LANGUAGE).parse(source_bytes)
+        root = tree.root_node
+
+        for child in root.children:
+            if child.type == "import_declaration":
+                imp_txt = _node_text(child, source_bytes).removeprefix("import ").removeprefix("static ").rstrip(";").strip()
+                cls_short = imp_txt.split(".")[-1]
+                if imp_txt and cls_short != "*":
+                    result.imports.append(ExtractedImport(imp_txt, cls_short, cls_short, child.start_point[0] + 1))
+            elif child.type in {"class_declaration", "interface_declaration", "record_declaration"}:
+                self._parse_java_class(child, source_bytes, lines, result)
+
+        return result
+
+    def _parse_java_class(
+        self,
+        cls_node: Node,
+        source_bytes: bytes,
+        lines: List[str],
+        result: FileASTResult,
+    ) -> None:
+        cls_name = _node_text(cls_node.child_by_field_name("name"), source_bytes)
+        if not cls_name:
+            return
+        mods_node = next((c for c in cls_node.children if c.type == "modifiers"), None)
+        mods_text = _node_text(mods_node, source_bytes)
+        s_line = cls_node.start_point[0] + 1
+        e_line = cls_node.end_point[0] + 1
+
+        is_entity = "@Entity" in mods_text or "@Table" in mods_text or "@Document" in mods_text
+        kind = "model" if is_entity else ("interface" if cls_node.type == "interface_declaration" else "class")
+
+        base_route = ""
+        rm_match = re.search(r'@RequestMapping\(\s*(?:value\s*=\s*|path\s*=\s*)?"([^"]+)"', mods_text)
+        if rm_match:
+            base_route = rm_match.group(1).rstrip("/")
+
+        result.symbols.append(
+            ExtractedSymbol(
+                name=cls_name,
+                qualified_name=cls_name,
+                kind=kind,
+                start_line=s_line,
+                end_line=e_line,
+                signature=f"class {cls_name}",
+                docstring=mods_text.replace("\n", " ")[:120] if is_entity else "",
+                snippet=_symbol_snippet(lines, s_line, e_line),
+            )
+        )
+
+        body = cls_node.child_by_field_name("body")
+        if body is None:
+            return
+
+        # Resolve Spring DI injected field types (private final UserService userService;)
+        field_types: Dict[str, str] = {}
+        for member in body.children:
+            if member.type == "field_declaration":
+                t_txt = _node_text(member.child_by_field_name("type"), source_bytes).split("<")[0].strip()
+                for decl in [c for c in member.children if c.type == "variable_declarator"]:
+                    f_name = _node_text(decl.child_by_field_name("name"), source_bytes)
+                    if f_name and t_txt:
+                        field_types[f_name] = t_txt
+
+        spring_map = {
+            "GetMapping": "GET",
+            "PostMapping": "POST",
+            "PutMapping": "PUT",
+            "PatchMapping": "PATCH",
+            "DeleteMapping": "DELETE",
+            "RequestMapping": "ANY",
+        }
+
+        for member in body.children:
+            if member.type == "method_declaration":
+                m_name = _node_text(member.child_by_field_name("name"), source_bytes)
+                if not m_name:
+                    continue
+                qname = f"{cls_name}.{m_name}"
+                m_mods = _node_text(next((c for c in member.children if c.type == "modifiers"), None), source_bytes)
+                m_params = _node_text(member.child_by_field_name("parameters"), source_bytes)
+                ms_line = member.start_point[0] + 1
+                me_line = member.end_point[0] + 1
+                m_kind = "method"
+
+                for ann_name, verb in spring_map.items():
+                    am = re.search(rf'@{ann_name}(?:\(\s*(?:value\s*=\s*|path\s*=\s*)?"([^"]*)"\s*\))?', m_mods)
+                    if am and f"@{ann_name}" in m_mods:
+                        sub_path = (am.group(1) or "").strip()
+                        if sub_path and not sub_path.startswith("/"):
+                            sub_path = "/" + sub_path
+                        full_path = f"{base_route}{sub_path}" or "/"
+                        m_kind = "route"
+                        result.endpoints.append(
+                            ExtractedEndpoint(
+                                direction="EXPOSED_BACKEND",
+                                http_method=verb,
+                                raw_path=full_path,
+                                normalized_path=normalize_api_path(full_path),
+                                symbol_qualified_name=qname,
+                                line=ms_line,
+                            )
+                        )
+                        break
+
+                result.symbols.append(
+                    ExtractedSymbol(
+                        name=m_name,
+                        qualified_name=qname,
+                        kind=m_kind,
+                        start_line=ms_line,
+                        end_line=me_line,
+                        signature=f"{m_name}{m_params}",
+                        docstring="",
+                        snippet=_symbol_snippet(lines, ms_line, me_line),
+                    )
+                )
+                m_body = member.child_by_field_name("body")
+                if m_body is not None:
+                    self._walk_java_calls(m_body, qname, cls_name, field_types, source_bytes, lines, result)
+
+    def _walk_java_calls(
+        self,
+        node: Node,
+        caller_qname: str,
+        cls_name: str,
+        field_types: Dict[str, str],
+        source_bytes: bytes,
+        lines: List[str],
+        result: FileASTResult,
+    ) -> None:
+        if node.type == "method_invocation":
+            obj_node = node.child_by_field_name("object")
+            name_node = node.child_by_field_name("name")
+            m_name = _node_text(name_node, source_bytes)
+            obj_txt = _node_text(obj_node, source_bytes).removeprefix("this.")
+            call_line = node.start_point[0] + 1
+            if m_name and m_name not in {"toString", "equals", "hashCode", "get", "set", "builder", "build", "stream", "map", "collect"}:
+                recv = field_types.get(obj_txt, obj_txt if obj_txt else cls_name)
+                result.calls.append(
+                    ExtractedCall(caller_qname, m_name, recv, "CALLS", call_line, _line_snippet(lines, call_line))
+                )
+        for child in node.children:
+            self._walk_java_calls(child, caller_qname, cls_name, field_types, source_bytes, lines, result)
+
+    # -------------------------------------------------------------------------
+    # SQL & PRISMA SCHEMA EXTRACTION
+    # -------------------------------------------------------------------------
+    def _extract_sql(self, content: str) -> FileASTResult:
+        result = FileASTResult()
+        lines = content.splitlines()
+        table_pattern = re.compile(
+            r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\"`\[]?[A-Za-z0-9_]+[\"`\]]?\.)?[\"`\[]?([A-Za-z0-9_]+)[\"`\]]?\s*\(",
+            re.IGNORECASE,
+        )
+        for m in table_pattern.finditer(content):
+            table_name = m.group(1)
+            start_line = content.count("\n", 0, m.start()) + 1
+            end_pos = content.find(";", m.end())
+            end_line = content.count("\n", 0, end_pos) + 1 if end_pos != -1 else min(len(lines), start_line + 30)
+            block = "\n".join(lines[start_line - 1 : min(len(lines), end_line)])
+            col_names = re.findall(r"^\s*[\"`]?([a-zA-Z_][a-zA-Z0-9_]*)[\"`]?\s+[A-Za-z]", block, re.MULTILINE)
+            filtered_cols = [
+                c for c in col_names
+                if c.upper() not in {"CREATE", "PRIMARY", "FOREIGN", "UNIQUE", "CONSTRAINT", "CHECK", "INDEX", "KEY"}
+            ][:12]
+            result.symbols.append(
+                ExtractedSymbol(
+                    name=table_name,
+                    qualified_name=table_name,
+                    kind="model",
+                    start_line=start_line,
+                    end_line=end_line,
+                    signature=f"CREATE TABLE {table_name}",
+                    docstring=f"[SQL Table: {table_name}] Columns: {', '.join(filtered_cols)}",
+                    snippet=_symbol_snippet(lines, start_line, end_line),
+                )
+            )
+        return result
+
+    def _extract_prisma(self, content: str) -> FileASTResult:
+        result = FileASTResult()
+        lines = content.splitlines()
+        for m in re.finditer(r"^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", content, re.MULTILINE):
+            model_name = m.group(1)
+            body = m.group(2)
+            start_line = content.count("\n", 0, m.start()) + 1
+            end_line = content.count("\n", 0, m.end()) + 1
+            fields = re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z]", body, re.MULTILINE)[:12]
+            result.symbols.append(
+                ExtractedSymbol(
+                    name=model_name,
+                    qualified_name=model_name,
+                    kind="model",
+                    start_line=start_line,
+                    end_line=end_line,
+                    signature=f"model {model_name}",
+                    docstring=f"[Prisma Model: {model_name}] Fields: {', '.join(fields)}",
+                    snippet=_symbol_snippet(lines, start_line, end_line),
+                )
+            )
+        return result

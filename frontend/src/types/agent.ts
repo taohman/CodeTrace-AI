@@ -173,3 +173,28 @@ export interface LLMSettingsStatus {
   openai_base_url: string;
   openai_model: string;
 }
+
+export interface PreviewDiffResponse {
+  file_path: string;
+  is_new_file: boolean;
+  diff_unified: string;
+  explanation: string;
+  llm_mode: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  project_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationMessageRecord {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant";
+  content: string;
+  agent_trace_json?: AgentAnalysisResponse | Record<string, never>;
+  created_at: string;
+}

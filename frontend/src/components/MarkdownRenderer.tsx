@@ -7,7 +7,7 @@ interface MarkdownRendererProps {
   onOpenFileRef?: (filePath: string, startLine?: number, endLine?: number) => void;
 }
 
-const FILE_REF_REGEX = /^([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|sql|prisma|json))(?::L(\d+)(?:-L?(\d+))?)?$/;
+const FILE_REF_REGEX = /^([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|rs|go|java|sql|prisma|toml|xml|md|json))(?::L(\d+)(?:-L?(\d+))?)?$/;
 
 export function MarkdownRenderer({ content, onOpenFileRef }: MarkdownRendererProps) {
   const lines = content.split("\n");

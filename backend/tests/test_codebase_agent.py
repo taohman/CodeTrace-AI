@@ -280,3 +280,81 @@ def test_8_fastapi_zip_upload_and_sse_streaming(isolated_env):
         assert "plan" in event_types
         assert "tool_call" in event_types
         assert "complete" in event_types
+
+
+def test_9_multilang_rust_go_java_sql_prisma_parsers():
+    extractor = TreeSitterASTExtractor()
+
+    rs = extractor.extract(
+        'use crate::repo::ContractRepo;\n#[derive(sqlx::FromRow)]\npub struct Contract { pub id: i64 }\n#[post("/api/contracts")]\npub async fn create_contract() { ContractRepo::save(); }\n',
+        "rust",
+    )
+    assert any(s.name == "Contract" and s.kind == "model" for s in rs.symbols)
+    assert any(ep.http_method == "POST" and ep.normalized_path == "/api/contracts" for ep in rs.endpoints)
+
+    go = extractor.extract(
+        'package main\ntype Order struct { ID uint `gorm:"primaryKey"` }\nfunc Register(r *gin.Engine) { r.POST("/api/orders/:id", CreateOrder) }\n',
+        "go",
+    )
+    assert any(s.name == "Order" and s.kind == "model" for s in go.symbols)
+    assert any(ep.http_method == "POST" and ep.normalized_path == "/api/orders/:param" for ep in go.endpoints)
+
+    java = extractor.extract(
+        'import com.app.UserService;\n@RestController\n@RequestMapping("/api/users")\npublic class UserController {\n  private final UserService userService;\n  @GetMapping("/{id}")\n  public User getUser() { return userService.findById(); }\n}\n',
+        "java",
+    )
+    assert any(s.qualified_name == "UserController.getUser" and s.kind == "route" for s in java.symbols)
+    assert any(ep.http_method == "GET" and ep.normalized_path == "/api/users/:param" for ep in java.endpoints)
+    assert any(c.receiver_hint == "UserService" and c.callee_name == "findById" for c in java.calls)
+
+    sql = extractor.extract(
+        "CREATE TABLE IF NOT EXISTS audit_logs (\n  id SERIAL PRIMARY KEY,\n  actor VARCHAR(120)\n);\n",
+        "sql",
+    )
+    assert any(s.name == "audit_logs" and s.kind == "model" for s in sql.symbols)
+
+    prisma = extractor.extract(
+        "model Invoice {\n  id Int @id\n  amount Float\n}\n",
+        "prisma",
+    )
+    assert any(s.name == "Invoice" and s.kind == "model" for s in prisma.symbols)
+
+
+def test_10_preview_diff_and_conversation_management(isolated_env):
+    pid = isolated_env["project_id"]
+    target_rel = "backend/src/models/user_model.py"
+    target_abs = isolated_env["repo_path"] / target_rel
+    original_disk_content = target_abs.read_text(encoding="utf-8")
+
+    with TestClient(app) as client:
+        # 1. Read-only Unified Diff Preview must NOT modify file on disk
+        diff_res = client.post(
+            f"/api/projects/{pid}/preview-diff",
+            json={
+                "file_path": target_rel,
+                "symbol_name": "UserModel",
+                "start_line": 8,
+                "end_line": 20,
+                "requirement": "Lock account after 5 failed login attempts",
+                "proposed_change": "Add failed_login_attempts and locked_until columns to UserModel",
+            },
+        )
+        assert diff_res.status_code == 200, diff_res.text
+        diff_data = diff_res.json()
+        assert "--- a/backend/src/models/user_model.py" in diff_data["diff_unified"]
+        assert "+++ b/backend/src/models/user_model.py" in diff_data["diff_unified"]
+        assert target_abs.read_text(encoding="utf-8") == original_disk_content
+
+        # 2. Conversation creation, listing, and deletion
+        chat_res = client.post("/api/chat", json={"project_id": pid, "query": "hi"})
+        assert chat_res.status_code == 200
+        conv_id = chat_res.json()["conversation_id"]
+
+        convs = client.get(f"/api/projects/{pid}/conversations").json()["conversations"]
+        assert any(c["id"] == conv_id for c in convs)
+
+        del_res = client.delete(f"/api/conversations/{conv_id}")
+        assert del_res.status_code == 200
+
+        convs_after = client.get(f"/api/projects/{pid}/conversations").json()["conversations"]
+        assert not any(c["id"] == conv_id for c in convs_after)

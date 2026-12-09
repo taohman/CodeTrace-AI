@@ -30,6 +30,8 @@ def compile_mermaid_diagram(flow: ExecutionFlowGraph) -> str:
         return 'flowchart TD\n    Empty["No verified code symbols matched this query in the codebase"]'
 
     if flow.diagram_type == "sequenceDiagram":
+        if not flow.edges:
+            return _compile_architecture_flowchart(flow.nodes, flow.edges, direction="LR")
         return _compile_sequence(flow.nodes, flow.edges)
     if flow.diagram_type == "architecture":
         return _compile_architecture_flowchart(flow.nodes, flow.edges, direction="LR")
@@ -54,11 +56,7 @@ def _compile_sequence(nodes: List[FlowNode], edges: List[FlowEdge]) -> str:
         lines.append(f'    participant {alias} as "{actor_title}"')
 
     if not edges:
-        for i in range(len(sorted_nodes) - 1):
-            a1 = id_map[sorted_nodes[i].id]
-            a2 = id_map[sorted_nodes[i + 1].id]
-            lines.append(f"    {a1}->>{a2}: Invoke")
-        return "\n".join(lines)
+        return _compile_architecture_flowchart(nodes, edges, direction="LR")
 
     forward_pairs: List[tuple[str, str, str]] = []
     for edge in edges:

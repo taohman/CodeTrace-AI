@@ -1,6 +1,8 @@
 import asyncio
+import difflib
 import json
 import queue
+import re
 import shutil
 import tempfile
 import threading
@@ -10,8 +12,9 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.agent.orchestrator import CodebaseUnderstandingOrchestrator
+from app.agent.orchestrator import CodebaseUnderstandingOrchestrator, _build_llm_client
 from app.config import RuntimeLLMConfig, get_llm_config, settings, update_llm_config
 from app.db.database import db_session, row_to_dict, utc_now_iso
 from app.db.vector_store import ProjectVectorStore
@@ -20,6 +23,8 @@ from app.ingestion.repo_manager import clone_git_repository, extract_zip_safely,
 from app.schemas.models import (
     AgentAnalysisResponse,
     ChatQueryRequest,
+    PreviewDiffRequest,
+    PreviewDiffResponse,
     ProjectCreateGitRequest,
     ProjectCreateLocalRequest,
 )
@@ -396,6 +401,123 @@ def get_conversation_detail(conversation_id: str) -> Dict[str, Any]:
             ).fetchall()
         ]
     return {"conversation": dict(conv), "messages": msgs}
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str) -> Dict[str, Any]:
+    with db_session() as conn:
+        conv = conn.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if not conv:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+    return {"deleted": conversation_id}
+
+
+@router.post("/projects/{project_id}/preview-diff", response_model=PreviewDiffResponse)
+def generate_patch_preview(project_id: str, req: PreviewDiffRequest) -> PreviewDiffResponse:
+    """Generates a read-only Unified Diff preview for a proposed change without modifying disk files."""
+    norm_path = req.file_path.strip().lstrip("/")
+    with db_session() as conn:
+        proj = conn.execute("SELECT root_path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    root_path = Path(proj["root_path"]).resolve()
+    abs_file = (root_path / norm_path).resolve()
+    if not str(abs_file).startswith(str(root_path)):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    is_new_file = not abs_file.exists()
+    full_lines = [] if is_new_file else abs_file.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    if is_new_file:
+        win_start, win_end = 1, 0
+        orig_slice: List[str] = []
+    else:
+        s_line = max(1, (req.start_line or 1) - 4)
+        e_line = min(len(full_lines), (req.end_line or min(len(full_lines), s_line + 45)) + 4)
+        if e_line - s_line > 90:
+            e_line = s_line + 90
+        win_start, win_end = s_line, e_line
+        orig_slice = full_lines[win_start - 1 : win_end]
+
+    llm, llm_mode = _build_llm_client()
+    proposed_slice: Optional[List[str]] = None
+    explanation = f"Bản xem trước gợi ý chỉnh sửa cho `{norm_path}` (chế độ đọc an toàn — không ghi đè file gốc)."
+
+    if llm is not None:
+        try:
+            sys_p = (
+                "Bạn là Senior Software Engineer. Hãy viết đoạn code ĐÃ CHỈNH SỬA thay thế trực tiếp cho đoạn code gốc bên dưới "
+                "để đáp ứng yêu cầu phát triển mới. Giữ nguyên style, thụt lề và ngôn ngữ lập trình của file.\n"
+                "Trả về đúng định dạng:\n"
+                "EXPLANATION: <1-2 câu giải thích ngắn gọn bằng tiếng Việt>\n"
+                "```code\n<đoạn code mới hoàn chỉnh thay cho đoạn gốc>\n```"
+            )
+            usr_p = (
+                f"File: {norm_path} ({'NEW FILE' if is_new_file else f'Lines {win_start}-{win_end}'})\n"
+                f"Symbol: {req.symbol_name or 'N/A'}\n"
+                f"Yêu cầu tổng thể: {req.requirement}\n"
+                f"Hướng thay đổi tại file này: {req.proposed_change}\n\n"
+                f"Đoạn code gốc hiện tại:\n```\n" + "\n".join(orig_slice) + "\n```"
+            )
+            resp = llm.invoke([SystemMessage(content=sys_p), HumanMessage(content=usr_p)])
+            raw = resp.content
+            txt = (
+                "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in raw)
+                if isinstance(raw, list)
+                else str(raw or "")
+            )
+            exp_m = re.search(r"EXPLANATION:\s*(.+)", txt)
+            if exp_m:
+                explanation = exp_m.group(1).strip()
+            code_m = re.search(r"```[A-Za-z0-9_-]*\n(.*?)```", txt, re.DOTALL)
+            if code_m:
+                proposed_slice = code_m.group(1).rstrip("\n").splitlines()
+        except Exception as exc:
+            llm_mode = f"graph_deterministic ({type(exc).__name__})"
+
+    if proposed_slice is None:
+        comment_prefix = "--" if norm_path.endswith(".sql") else ("//" if norm_path.endswith((".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java")) else "#")
+        if is_new_file:
+            proposed_slice = [
+                f"{comment_prefix} Proposed new file: {norm_path}",
+                f"{comment_prefix} Requirement: {req.requirement[:100]}",
+                f"{comment_prefix} Action: {req.proposed_change[:120]}",
+            ]
+        else:
+            proposed_slice = list(orig_slice)
+            insert_idx = min(1, len(proposed_slice))
+            indent = re.match(r"^\s*", proposed_slice[insert_idx - 1] if proposed_slice else "").group(0)  # type: ignore[union-attr]
+            proposed_slice.insert(
+                insert_idx,
+                f"{indent}{comment_prefix} [Proposed Change] {req.proposed_change[:110]}",
+            )
+
+    if is_new_file:
+        new_full = proposed_slice
+    else:
+        new_full = full_lines[: win_start - 1] + proposed_slice + full_lines[win_end:]
+
+    diff_lines = list(
+        difflib.unified_diff(
+            full_lines,
+            new_full,
+            fromfile="/dev/null" if is_new_file else f"a/{norm_path}",
+            tofile=f"b/{norm_path}",
+            n=3,
+            lineterm="",
+        )
+    )
+    diff_text = "\n".join(diff_lines) if diff_lines else f"--- a/{norm_path}\n+++ b/{norm_path}\n@@ No line changes generated @@"
+
+    return PreviewDiffResponse(
+        file_path=norm_path,
+        is_new_file=is_new_file,
+        diff_unified=diff_text,
+        explanation=explanation,
+        llm_mode=llm_mode,
+    )
 
 
 @router.post("/chat", response_model=AgentAnalysisResponse)

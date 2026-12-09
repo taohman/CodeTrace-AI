@@ -58,6 +58,7 @@ class AgentGraphState(TypedDict, total=False):
     git_insights: Dict[str, Any]
     llm_custom_plan: List[Dict[str, Any]]
     llm_direct_answer: Optional[str]
+    llm_flow_graph: Optional[Dict[str, Any]]
     execution_flow: Dict[str, Any]
     change_impact: Optional[Dict[str, Any]]
     citations: List[Dict[str, Any]]
@@ -316,6 +317,7 @@ class CodebaseUnderstandingOrchestrator:
             "reused_cached_flow": False,
             "llm_custom_plan": llm_custom_plan,
             "llm_direct_answer": None,
+            "llm_flow_graph": None,
             "discovered_symbols": [],
             "discovered_files": [],
             "traversed_edges": [],
@@ -721,13 +723,16 @@ class CodebaseUnderstandingOrchestrator:
                 ),
             ]
 
-            def extract_text(raw_content: Any) -> str:
+            def extract_delta(raw_content: Any) -> str:
                 if isinstance(raw_content, list):
-                    return "\n".join(
+                    return "".join(
                         b.get("text", "") if isinstance(b, dict) else str(b)
                         for b in raw_content
-                    ).strip()
-                return str(raw_content or "").strip()
+                    )
+                return str(raw_content or "")
+
+            def extract_text(raw_content: Any) -> str:
+                return extract_delta(raw_content).strip()
 
             final_answer = ""
             seen_sym_ids: Set[str] = set()
@@ -735,25 +740,62 @@ class CodebaseUnderstandingOrchestrator:
             seen_up_ids: Set[str] = set()
 
             for round_idx in range(6):
+                if round_idx < len(plan) and plan[round_idx]["status"] == "pending":
+                    plan[round_idx]["status"] = "in_progress"
+                    self._emit("plan", {"plan": plan})
+
                 self._emit(
                     "status",
                     {
                         "stage": "llm_investigate",
-                        "message": f"LLM reasoning & tool calling (step {round_idx + 1})...",
+                        "message": f"Đang suy luận & phân tích mã nguồn (bước {round_idx + 1})...",
                     },
                 )
-                ai_msg = llm_with_tools.invoke(messages)
+
+                acc_msg: Any = None
+                streamed_chunks: List[str] = []
+                for chunk in llm_with_tools.stream(messages):
+                    acc_msg = chunk if acc_msg is None else acc_msg + chunk
+                    has_tools_so_far = bool(
+                        getattr(chunk, "tool_call_chunks", None)
+                        or getattr(chunk, "tool_calls", None)
+                        or getattr(acc_msg, "tool_calls", None)
+                    )
+                    delta_txt = extract_delta(chunk.content)
+                    if delta_txt and not has_tools_so_far:
+                        streamed_chunks.append(delta_txt)
+                        self._emit("token", {"delta": delta_txt})
+
+                if acc_msg is None:
+                    break
+                ai_msg = acc_msg
                 messages.append(ai_msg)
 
                 tool_calls = getattr(ai_msg, "tool_calls", None) or []
                 if not tool_calls:
-                    final_answer = extract_text(ai_msg.content)
+                    final_answer = "".join(streamed_chunks).strip() or extract_text(ai_msg.content)
                     break
+
+                if round_idx < len(plan):
+                    plan[round_idx]["status"] = "verified"
+                    self._emit("plan", {"plan": plan})
 
                 for tc in tool_calls:
                     t_name = tc.get("name", "")
                     t_args = tc.get("args", {}) or {}
                     t_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+
+                    # Emit human-friendly live tool activity status
+                    status_label = {
+                        "code_reader": f"Đang đọc {t_args.get('relative_path', 'source file')}...",
+                        "file_search": f"Đang tìm kiếm file '{t_args.get('query', '')}'...",
+                        "symbol_search": f"Đang tra cứu symbol '{t_args.get('query', '')}'...",
+                        "dependency_analyzer": f"Đang truy vết phụ thuộc '{t_args.get('target', '')}'...",
+                        "ast_analyzer": f"Đang phân tích AST {t_args.get('relative_path', '')}...",
+                        "git_analyzer": "Đang phân tích lịch sử Git commit...",
+                    }.get(t_name, f"Đang chạy công cụ {t_name}...")
+                    self._emit("status", {"stage": "tool_exec", "message": status_label})
+
                     tool_obj = tool_map.get(t_name)
                     if tool_obj is None:
                         t_result: Any = {"error": f"Unknown tool: {t_name}"}
@@ -807,29 +849,40 @@ class CodebaseUnderstandingOrchestrator:
                     )
 
             if not final_answer:
-                synth_msg = llm.invoke(
+                self._emit("status", {"stage": "llm_synthesize", "message": "Đang tổng hợp báo cáo phân tích từ mã nguồn..."})
+                synth_parts: List[str] = []
+                for chunk in llm.stream(
                     messages
                     + [
                         HumanMessage(
                             content="Hãy tổng hợp ngay câu trả lời hoàn chỉnh bằng tiếng Việt dựa trên toàn bộ source code và kết quả tool bạn vừa đọc."
                         )
                     ]
-                )
-                final_answer = extract_text(synth_msg.content)
+                ):
+                    delta = extract_delta(chunk.content)
+                    if delta:
+                        synth_parts.append(delta)
+                        self._emit("token", {"delta": delta})
+                final_answer = "".join(synth_parts).strip()
 
             if not final_answer:
                 return None
 
             # Ensure Execution Flow & Dependency Graph tabs are populated even if LLM only used code_reader/file_search
-            if state["intent"] in {"FLOW_TRACE", "FEATURE_MODIFICATION", "IMPACT_ANALYSIS"} and "UNVERIFIED" not in final_answer:
+            if state["intent"] in {"FLOW_TRACE", "FEATURE_MODIFICATION", "IMPACT_ANALYSIS", "ARCHITECTURE_OVERVIEW"} and "UNVERIFIED" not in final_answer:
                 if not discovered_symbols:
+                    search_q = "app main route service model" if state["intent"] == "ARCHITECTURE_OVERVIEW" else state["focus_terms"]
                     for layer in ("frontend", "backend", "database"):
                         discovered_symbols.extend(
-                            self.toolkit.symbol_search(state["focus_terms"], layer_filter=layer, top_k=4)["results"]
+                            self.toolkit.symbol_search(search_q, layer_filter=layer, top_k=4)["results"]
                         )
                     self._flush_new_tool_events()
 
-                if state["intent"] == "IMPACT_ANALYSIS" and not upstream_edges and discovered_symbols:
+                if state["intent"] == "ARCHITECTURE_OVERVIEW" and not traversed_edges:
+                    bridges = self.toolkit.dependency_analyzer("/api/", direction="api_bridge")
+                    self._flush_new_tool_events()
+                    traversed_edges.extend(bridges.get("http_bridges", []))
+                elif state["intent"] == "IMPACT_ANALYSIS" and not upstream_edges and discovered_symbols:
                     seed_name = (state.get("explicit_identifiers") or [discovered_symbols[0]["qualified_name"]])[0]
                     up_res = self.toolkit.dependency_analyzer(seed_name, direction="upstream_callers", max_depth=4)
                     self._flush_new_tool_events()
@@ -850,6 +903,23 @@ class CodebaseUnderstandingOrchestrator:
                                 traversed_edges.append(ed)
 
             is_unverified = "UNVERIFIED" in final_answer
+            llm_flow_dict = None
+            if not is_unverified and state["intent"] in {
+                "FLOW_TRACE",
+                "FEATURE_MODIFICATION",
+                "IMPACT_ANALYSIS",
+                "ARCHITECTURE_OVERVIEW",
+            }:
+                llm_flow_dict = self._build_llm_verified_flow_graph(
+                    llm=llm,
+                    state=state,
+                    final_answer=final_answer,
+                    discovered_symbols=discovered_symbols,
+                    traversed_edges=traversed_edges,
+                    upstream_edges=upstream_edges,
+                    read_snippets=read_snippets,
+                )
+
             for p in plan:
                 p["status"] = "unverified" if is_unverified else "verified"
             self._emit("plan", {"plan": plan})
@@ -864,7 +934,165 @@ class CodebaseUnderstandingOrchestrator:
                 "read_snippets": read_snippets,
                 "git_insights": git_insights,
                 "llm_direct_answer": final_answer,
+                "llm_flow_graph": llm_flow_dict,
             }
+        except Exception:
+            return None
+
+    def _build_llm_verified_flow_graph(
+        self,
+        llm: Any,
+        state: AgentGraphState,
+        final_answer: str,
+        discovered_symbols: List[Dict[str, Any]],
+        traversed_edges: List[Dict[str, Any]],
+        upstream_edges: List[Dict[str, Any]],
+        read_snippets: Dict[str, Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Asks the LLM to structure the exact verified flow from the code it read, strictly validated against SQLite files."""
+        try:
+            with db_session(self.db_path) as conn:
+                file_rows = conn.execute(
+                    "SELECT id, relative_path, layer FROM files WHERE project_id = ?",
+                    (self.project_id,),
+                ).fetchall()
+                valid_files = {r["relative_path"]: r["layer"] for r in file_rows}
+                sym_rows = conn.execute(
+                    """
+                    SELECT s.name, s.qualified_name, s.kind, s.start_line, s.end_line, f.relative_path
+                    FROM symbols s JOIN files f ON f.id = s.file_id
+                    WHERE s.project_id = ?
+                    """,
+                    (self.project_id,),
+                ).fetchall()
+
+            sym_lookup: Dict[tuple[str, str], Dict[str, Any]] = {}
+            for sr in sym_rows:
+                d = dict(sr)
+                sym_lookup[(d["relative_path"], d["qualified_name"].lower())] = d
+                sym_lookup[(d["relative_path"], d["name"].lower())] = d
+
+            preferred_type = (
+                "sequenceDiagram"
+                if state["intent"] == "FLOW_TRACE"
+                else ("dependency" if state["intent"] == "IMPACT_ANALYSIS" else "architecture")
+            )
+
+            graph_prompt = (
+                "Based ONLY on your verified codebase analysis below, construct an accurate execution/architecture graph JSON "
+                "showing how the project ACTUALLY works.\n"
+                "RULES:\n"
+                "1. Every node's `file_path` MUST be an exact path from the provided valid files list.\n"
+                "2. Include 4 to 10 key nodes in true execution order (Frontend -> Backend Route/Controller -> Service/Agent -> Repo/Database) "
+                "and ONLY real edges/interactions you observed in the code.\n"
+                "3. Return ONLY valid JSON with schema:\n"
+                '{"diagram_type": "' + preferred_type + '", '
+                '"nodes": [{"id": "n1", "symbol_name": "LoginForm", "file_path": "exact/path", "layer": "frontend|backend|database|shared", "kind": "component|route|class|function|model", "start_line": 1}], '
+                '"edges": [{"source_id": "n1", "target_id": "n2", "label": "POST /api/auth/login", "relation_type": "HTTP_CALLS|CALLS|USES_MODEL"}]}'
+            )
+
+            snippets_summary = "\n".join(
+                f"- {fp}: L{sn.get('start_line', 1)}-L{sn.get('end_line', 1)}"
+                for fp, sn in list(read_snippets.items())[:10]
+            )
+            valid_paths_sample = sorted(valid_files.keys())[:80]
+            resp = llm.invoke(
+                [
+                    SystemMessage(content=graph_prompt),
+                    HumanMessage(
+                        content=(
+                            f"Question: {state['query']}\n"
+                            f"Verified Answer:\n{final_answer[:2800]}\n\n"
+                            f"Files read:\n{snippets_summary}\n\n"
+                            f"Valid file paths in repo:\n{json.dumps(valid_paths_sample)}"
+                        )
+                    ),
+                ]
+            )
+            raw = resp.content
+            txt = (
+                "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in raw)
+                if isinstance(raw, list)
+                else str(raw or "")
+            )
+            m = re.search(r"\{.*\}", txt, re.DOTALL)
+            if not m:
+                return None
+            parsed = json.loads(m.group(0))
+
+            nodes_out: List[FlowNode] = []
+            valid_ids: Set[str] = set()
+            for raw_n in parsed.get("nodes", [])[:12]:
+                fp_raw = str(raw_n.get("file_path", "")).strip().lstrip("/")
+                if fp_raw.startswith("./"):
+                    fp_raw = fp_raw[2:]
+                fp = fp_raw if fp_raw in valid_files else next(
+                    (k for k in valid_files if k.endswith("/" + fp_raw)),
+                    None,
+                )
+                if not fp:
+                    continue
+                nid = str(raw_n.get("id") or f"n{len(nodes_out) + 1}")
+                sname = str(raw_n.get("symbol_name") or Path(fp).stem).strip()
+                db_sym = sym_lookup.get((fp, sname.lower()))
+                raw_layer = str(raw_n.get("layer") or valid_files[fp])
+                norm_layer = raw_layer if raw_layer in {"frontend", "backend", "database", "shared", "external"} else "backend"
+                nodes_out.append(
+                    FlowNode(
+                        id=nid,
+                        label=sname,
+                        layer=norm_layer,  # type: ignore[arg-type]
+                        file_path=fp,
+                        symbol_name=db_sym["qualified_name"] if db_sym else sname,
+                        kind=db_sym["kind"] if db_sym else str(raw_n.get("kind") or "function"),
+                        start_line=db_sym["start_line"] if db_sym else int(raw_n.get("start_line") or 1),
+                        end_line=db_sym["end_line"] if db_sym else int(raw_n.get("start_line") or 1),
+                        verified=True,
+                    )
+                )
+                valid_ids.add(nid)
+
+            if len(nodes_out) < 2:
+                return None
+
+            edges_out: List[FlowEdge] = []
+            node_file_by_id = {n.id: f"{n.file_path}:L{n.start_line}" for n in nodes_out}
+            alias_to_id: Dict[str, str] = {}
+            for n in nodes_out:
+                alias_to_id[n.id] = n.id
+                alias_to_id[n.symbol_name.lower()] = n.id
+                alias_to_id[n.file_path.lower()] = n.id
+
+            for raw_e in parsed.get("edges", [])[:20]:
+                src_raw = str(raw_e.get("source_id", ""))
+                tgt_raw = str(raw_e.get("target_id", ""))
+                src = alias_to_id.get(src_raw) or alias_to_id.get(src_raw.lower(), "")
+                tgt = alias_to_id.get(tgt_raw) or alias_to_id.get(tgt_raw.lower(), "")
+                if src in valid_ids and tgt in valid_ids and src != tgt:
+                    edges_out.append(
+                        FlowEdge(
+                            source_id=src,
+                            target_id=tgt,
+                            label=str(raw_e.get("label") or raw_e.get("relation_type") or "CALLS")[:60],
+                            relation_type=str(raw_e.get("relation_type") or "CALLS"),
+                            evidence_ref=node_file_by_id.get(src, ""),
+                            verified=True,
+                        )
+                    )
+
+            d_type = parsed.get("diagram_type")
+            if d_type not in {"sequenceDiagram", "flowchart", "architecture", "dependency"}:
+                d_type = preferred_type
+
+            flow = ExecutionFlowGraph(
+                title=f"Verified Flow: {state['query'][:70]}",
+                diagram_type=d_type,  # type: ignore[arg-type]
+                nodes=nodes_out,
+                edges=edges_out,
+                unverified_notes=[],
+            )
+            flow.mermaid_code = compile_mermaid_diagram(flow)
+            return flow.model_dump()
         except Exception:
             return None
 
@@ -975,7 +1203,10 @@ class CodebaseUnderstandingOrchestrator:
                 "llm_mode": llm_mode,
             }
 
-        flow_graph = self._assemble_execution_flow(state)
+        if state.get("llm_flow_graph"):
+            flow_graph = ExecutionFlowGraph(**state["llm_flow_graph"])
+        else:
+            flow_graph = self._assemble_execution_flow(state)
         citations = self._collect_verified_citations(state, flow_graph)
         impact_report: Optional[ChangeImpactReport] = None
 

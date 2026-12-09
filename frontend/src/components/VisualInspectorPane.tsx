@@ -1,25 +1,33 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   FileCode,
+  FileDiff,
   GitBranch,
   Layers,
+  Loader2,
   ShieldAlert,
 } from "lucide-react";
 import {
+  ChangeImpactItem,
   ChangeImpactReport,
   ExecutionFlowGraph,
   FileDetailResponse,
   FlowNode,
+  PreviewDiffResponse,
 } from "@/types/agent";
+import { previewFileDiff } from "@/lib/api";
 import { MermaidDiagram } from "@/components/MermaidDiagram";
 
 export type InspectorTab = "flow" | "impact" | "code";
 
 interface VisualInspectorPaneProps {
+  projectId: string | null;
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   executionFlow: ExecutionFlowGraph | null;
@@ -45,6 +53,7 @@ const LAYER_PILL: Record<string, string> = {
 };
 
 export function VisualInspectorPane({
+  projectId,
   activeTab,
   onTabChange,
   executionFlow,
@@ -54,6 +63,35 @@ export function VisualInspectorPane({
   onJumpToCode,
 }: VisualInspectorPaneProps) {
   const highlightedLineRef = useRef<HTMLDivElement | null>(null);
+  const [diffMap, setDiffMap] = useState<Record<string, PreviewDiffResponse>>({});
+  const [diffOpenMap, setDiffOpenMap] = useState<Record<string, boolean>>({});
+  const [diffLoadingKey, setDiffLoadingKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  async function handleToggleDiffPreview(item: ChangeImpactItem, cardKey: string) {
+    if (!projectId || !changeImpact) return;
+    if (diffMap[cardKey]) {
+      setDiffOpenMap((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }));
+      return;
+    }
+    setDiffLoadingKey(cardKey);
+    try {
+      const res = await previewFileDiff(projectId, {
+        file_path: item.file_path,
+        symbol_name: item.symbol_name,
+        start_line: item.start_line,
+        end_line: item.end_line,
+        requirement: changeImpact.requirement_summary,
+        proposed_change: item.proposed_change,
+      });
+      setDiffMap((prev) => ({ ...prev, [cardKey]: res }));
+      setDiffOpenMap((prev) => ({ ...prev, [cardKey]: true }));
+    } catch {
+      // Ignore network failure gracefully
+    } finally {
+      setDiffLoadingKey(null);
+    }
+  }
 
   useEffect(() => {
     if (activeTab === "code" && highlightedLineRef.current) {
@@ -144,6 +182,10 @@ export function VisualInspectorPane({
                 <MermaidDiagram
                   code={executionFlow.mermaid_code}
                   title={`${executionFlow.diagram_type} — ${executionFlow.nodes.length} verified nodes, ${executionFlow.edges.length} edges`}
+                  nodes={executionFlow.nodes}
+                  onNodeClick={(node) =>
+                    onJumpToCode(node.file_path, node.start_line, node.end_line)
+                  }
                 />
 
                 {executionFlow.unverified_notes.length > 0 && (
@@ -230,59 +272,130 @@ export function VisualInspectorPane({
                 </div>
 
                 <div className="space-y-2.5">
-                  {changeImpact.items.map((item, idx) => (
-                    <div
-                      key={`${item.file_path}_${idx}`}
-                      className="p-3 rounded-xl border border-slate-800 bg-slate-950/80 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
-                            IMPACT_STYLES[item.category] || IMPACT_STYLES.OPTIONAL
-                          }`}
-                        >
-                          {item.category}
-                        </span>
-                        <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                          {item.layer}
-                        </span>
-                      </div>
+                  {changeImpact.items.map((item, idx) => {
+                    const cardKey = `${item.file_path}_${item.symbol_name || idx}`;
+                    const diffData = diffMap[cardKey];
+                    const isDiffOpen = diffOpenMap[cardKey] ?? false;
+                    const isLoadingDiff = diffLoadingKey === cardKey;
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onJumpToCode(
-                            item.file_path,
-                            item.start_line || undefined,
-                            item.end_line || undefined
-                          )
-                        }
-                        className="text-left block w-full group"
+                    return (
+                      <div
+                        key={cardKey}
+                        className="p-3 rounded-xl border border-slate-800 bg-slate-950/80 space-y-2"
                       >
-                        <div className="text-xs font-mono font-semibold text-indigo-300 group-hover:underline break-all">
-                          {item.file_path}
-                          {item.start_line ? `:L${item.start_line}` : ""}
-                          {item.end_line && item.end_line !== item.start_line
-                            ? `-L${item.end_line}`
-                            : ""}
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                              IMPACT_STYLES[item.category] || IMPACT_STYLES.OPTIONAL
+                            }`}
+                          >
+                            {item.category}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isLoadingDiff}
+                              onClick={() => handleToggleDiffPreview(item, cardKey)}
+                              className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 transition-colors"
+                            >
+                              {isLoadingDiff ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <FileDiff className="w-3 h-3" />
+                              )}
+                              {diffData
+                                ? isDiffOpen
+                                  ? "Hide Diff"
+                                  : "Show Diff"
+                                : "Preview Suggested Diff"}
+                            </button>
+                            <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                              {item.layer}
+                            </span>
+                          </div>
                         </div>
-                        {item.symbol_name && (
-                          <div className="text-[11px] font-mono text-slate-300 mt-0.5">
-                            Symbol: {item.symbol_name}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onJumpToCode(
+                              item.file_path,
+                              item.start_line || undefined,
+                              item.end_line || undefined
+                            )
+                          }
+                          className="text-left block w-full group"
+                        >
+                          <div className="text-xs font-mono font-semibold text-indigo-300 group-hover:underline break-all">
+                            {item.file_path}
+                            {item.start_line ? `:L${item.start_line}` : ""}
+                            {item.end_line && item.end_line !== item.start_line
+                              ? `-L${item.end_line}`
+                              : ""}
+                          </div>
+                          {item.symbol_name && (
+                            <div className="text-[11px] font-mono text-slate-300 mt-0.5">
+                              Symbol: {item.symbol_name}
+                            </div>
+                          )}
+                        </button>
+
+                        <p className="text-xs text-slate-300">
+                          <span className="text-slate-400 font-medium">Why: </span>
+                          {item.reason}
+                        </p>
+                        <p className="text-xs text-emerald-300/90">
+                          <span className="text-slate-400 font-medium">Action: </span>
+                          {item.proposed_change}
+                        </p>
+
+                        {diffData && isDiffOpen && (
+                          <div className="mt-2 rounded-lg border border-slate-800 bg-slate-900/90 overflow-hidden">
+                            <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-slate-800 bg-slate-950/70 gap-2">
+                              <span className="text-[11px] text-slate-300 truncate">
+                                {diffData.explanation}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await navigator.clipboard.writeText(diffData.diff_unified);
+                                  setCopiedKey(cardKey);
+                                  setTimeout(() => setCopiedKey(null), 1600);
+                                }}
+                                className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                                title="Copy Unified Diff"
+                              >
+                                {copiedKey === cardKey ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <div className="p-2 overflow-x-auto max-h-64 font-mono text-[11px] leading-5">
+                              {diffData.diff_unified.split("\n").map((dLine, dIdx) => {
+                                let lineCls = "text-slate-300";
+                                if (dLine.startsWith("+++") || dLine.startsWith("---")) {
+                                  lineCls = "text-slate-400 font-semibold";
+                                } else if (dLine.startsWith("@@")) {
+                                  lineCls = "bg-indigo-500/15 text-indigo-300";
+                                } else if (dLine.startsWith("+")) {
+                                  lineCls = "bg-emerald-500/15 text-emerald-300";
+                                } else if (dLine.startsWith("-")) {
+                                  lineCls = "bg-rose-500/15 text-rose-300";
+                                }
+                                return (
+                                  <pre key={dIdx} className={`px-1.5 whitespace-pre ${lineCls}`}>
+                                    {dLine || " "}
+                                  </pre>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
-                      </button>
-
-                      <p className="text-xs text-slate-300">
-                        <span className="text-slate-400 font-medium">Why: </span>
-                        {item.reason}
-                      </p>
-                      <p className="text-xs text-emerald-300/90">
-                        <span className="text-slate-400 font-medium">Action: </span>
-                        {item.proposed_change}
-                      </p>
-                    </div>
-                  ))}
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {changeImpact.recommended_tests.length > 0 && (

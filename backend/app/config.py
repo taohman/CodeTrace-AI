@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -40,6 +41,10 @@ class Settings(BaseSettings):
         return self.data_dir / "repos"
 
     @property
+    def llm_settings_path(self) -> Path:
+        return self.data_dir / "llm_settings.json"
+
+    @property
     def sample_app_dir(self) -> Path:
         return PROJECT_ROOT / "sample_target_app"
 
@@ -58,21 +63,40 @@ settings.data_dir.mkdir(parents=True, exist_ok=True)
 settings.vectors_dir.mkdir(parents=True, exist_ok=True)
 settings.repos_dir.mkdir(parents=True, exist_ok=True)
 
-_runtime_llm_override = RuntimeLLMConfig(
-    provider=settings.llm_provider,
-    gemini_api_key=settings.gemini_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"),
-    gemini_model=settings.gemini_model,
-    openai_api_key=settings.openai_api_key or os.environ.get("OPENAI_API_KEY"),
-    openai_base_url=settings.openai_base_url or os.environ.get("OPENAI_BASE_URL"),
-    openai_model=settings.openai_model,
-)
+def _load_initial_llm_config() -> RuntimeLLMConfig:
+    base = RuntimeLLMConfig(
+        provider=settings.llm_provider,
+        gemini_api_key=settings.gemini_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"),
+        gemini_model=settings.gemini_model,
+        openai_api_key=settings.openai_api_key or os.environ.get("OPENAI_API_KEY"),
+        openai_base_url=settings.openai_base_url or os.environ.get("OPENAI_BASE_URL"),
+        openai_model=settings.openai_model,
+    )
+    cfg_file = settings.llm_settings_path
+    if cfg_file.exists():
+        try:
+            saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+            return RuntimeLLMConfig(
+                provider=saved.get("provider") or base.provider,
+                gemini_api_key=saved.get("gemini_api_key") or base.gemini_api_key,
+                gemini_model=saved.get("gemini_model") or base.gemini_model,
+                openai_api_key=saved.get("openai_api_key") or base.openai_api_key,
+                openai_base_url=saved.get("openai_base_url") if saved.get("openai_base_url") is not None else base.openai_base_url,
+                openai_model=saved.get("openai_model") or base.openai_model,
+            )
+        except Exception:
+            pass
+    return base
+
+
+_runtime_llm_override = _load_initial_llm_config()
 
 
 def get_llm_config() -> RuntimeLLMConfig:
     return _runtime_llm_override
 
 
-def update_llm_config(update: RuntimeLLMConfig) -> RuntimeLLMConfig:
+def update_llm_config(update: RuntimeLLMConfig, persist: bool = True) -> RuntimeLLMConfig:
     global _runtime_llm_override
     _runtime_llm_override = RuntimeLLMConfig(
         provider=update.provider or _runtime_llm_override.provider,
@@ -82,4 +106,15 @@ def update_llm_config(update: RuntimeLLMConfig) -> RuntimeLLMConfig:
         openai_base_url=update.openai_base_url if update.openai_base_url is not None else _runtime_llm_override.openai_base_url,
         openai_model=update.openai_model or _runtime_llm_override.openai_model,
     )
+    if persist:
+        try:
+            cfg_file = settings.llm_settings_path
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(
+                json.dumps(_runtime_llm_override.model_dump(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_file, 0o600)
+        except OSError:
+            pass
     return _runtime_llm_override
